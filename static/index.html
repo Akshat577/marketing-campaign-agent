@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Autonomous Marketing Campaign Agent</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">M</div>
+        <div>
+          <div class="brand-title">MarketAgent AI</div>
+          <div class="brand-sub">Autonomous Campaign Studio</div>
+        </div>
+      </div>
+
+      <button id="newCampaignBtn" class="btn btn-primary btn-block">+ New Campaign</button>
+
+      <div class="sidebar-section-title">Campaigns</div>
+      <div id="campaignList" class="campaign-list"></div>
+
+      <div class="sidebar-footer">
+        <div id="engineStatus" class="engine-status"></div>
+        <button id="openSettingsBtn" class="btn btn-ghost btn-block">⚙ API &amp; Free SMTP Settings</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <!-- Create Campaign View -->
+      <section id="createView" class="view">
+        <div class="page-header">
+          <div>
+            <h1>Launch a New Marketing Campaign</h1>
+            <p class="muted">Give your product, pricing, cost, and audience target. The agent plans the campaign, generates multi-channel creatives with live tracking links, and models &amp; tracks reach, interest, and profit.</p>
+          </div>
+          <button id="fillSampleBtn" class="btn btn-secondary" type="button">Load Sample (5 Lakhs Target)</button>
+        </div>
+
+        <form id="createCampaignForm" class="card form-grid">
+          <div class="form-group span-2">
+            <label for="campName">Campaign Name</label>
+            <input id="campName" required placeholder="e.g. HydroPulse Q1 Launch" />
+          </div>
+
+          <div class="form-group">
+            <label for="productName">Product Name</label>
+            <input id="productName" required placeholder="e.g. HydroPulse Smart Bottle" />
+          </div>
+
+          <div class="form-group">
+            <label for="currency">Currency</label>
+            <select id="currency">
+              <option value="INR" selected>INR (₹)</option>
+              <option value="USD">USD ($)</option>
+            </select>
+          </div>
+
+          <div class="form-group span-2">
+            <label for="productDesc">Product Description &amp; Key Value</label>
+            <textarea id="productDesc" rows="3" required placeholder="Describe what the product does, who it helps, and why buyers love it..."></textarea>
+          </div>
+
+          <div class="form-group">
+            <label for="sellingPrice">Selling Price (per unit)</label>
+            <input id="sellingPrice" type="number" step="0.01" min="1" required placeholder="1999" />
+          </div>
+
+          <div class="form-group">
+            <label for="unitCost">Product Cost / COGS (per unit)</label>
+            <input id="unitCost" type="number" step="0.01" min="0" required placeholder="650" />
+          </div>
+
+          <div class="form-group">
+            <label for="marketingBudget">Marketing Budget</label>
+            <input id="marketingBudget" type="number" step="0.01" min="1" required placeholder="150000" />
+          </div>
+
+          <div class="form-group">
+            <label for="profitGoal">Target Net Profit Goal</label>
+            <input id="profitGoal" type="number" step="0.01" min="0" required placeholder="400000" />
+          </div>
+
+          <div class="form-group">
+            <label for="audienceSize">Target Audience Size</label>
+            <input id="audienceSize" type="number" min="100" required value="500000" />
+            <div class="quick-pills">
+              <button type="button" class="pill-btn" data-aud="100000">1 Lakh</button>
+              <button type="button" class="pill-btn" data-aud="500000">5 Lakhs</button>
+              <button type="button" class="pill-btn" data-aud="1000000">10 Lakhs</button>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="audienceDesc">Target Audience Profile</label>
+            <input id="audienceDesc" value="Fitness-conscious professionals & urban shoppers aged 22-40" />
+          </div>
+
+          <div class="form-group span-2">
+            <label>Marketing Channels</label>
+            <div class="channel-checks">
+              <label class="check-pill"><input type="checkbox" name="channels" value="meta_facebook" checked /> Meta Ads (Facebook)</label>
+              <label class="check-pill"><input type="checkbox" name="channels" value="meta_instagram" checked /> Meta Ads (Instagram)</label>
+              <label class="check-pill"><input type="checkbox" name="channels" value="google_ads" checked /> Google Ads</label>
+              <label class="check-pill"><input type="checkbox" name="channels" value="email" checked /> Email Marketing</label>
+              <label class="check-pill"><input type="checkbox" name="channels" value="sms" checked /> SMS Campaign</label>
+            </div>
+          </div>
+
+          <div class="form-group span-2">
+            <label for="marketingNotes">How You Want to Market It (Agent Instructions)</label>
+            <textarea id="marketingNotes" rows="2" placeholder="e.g. Highlight daily convenience, launch discount, strong urgency on Instagram and SMS..."></textarea>
+          </div>
+
+          <div class="form-actions span-2">
+            <button type="submit" id="createSubmitBtn" class="btn btn-primary btn-lg">Plan Campaign &amp; Generate Creatives</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Active Campaign Workspace -->
+      <section id="campaignView" class="view hidden">
+        <div class="page-header">
+          <div>
+            <div class="header-badges">
+              <span id="campStatusBadge" class="status-badge">planned</span>
+              <span id="campSourceBadge" class="source-badge">built-in-strategist</span>
+            </div>
+            <h1 id="campTitle">Campaign</h1>
+            <p id="campSubtitle" class="muted"></p>
+          </div>
+          <div class="header-actions">
+            <a id="openLandingLink" href="#" target="_blank" class="btn btn-ghost">↗ Open Offer Page</a>
+            <button id="runPulseBtn" class="btn btn-secondary">+ Simulate Wave</button>
+            <button id="runFullBtn" class="btn btn-primary">▶ Run Campaign</button>
+            <button id="deleteCampBtn" class="btn btn-danger-ghost" title="Delete campaign">🗑</button>
+          </div>
+        </div>
+
+        <nav class="tabs">
+          <button class="tab-btn active" data-tab="overview">Overview &amp; Agent</button>
+          <button class="tab-btn" data-tab="strategy">Strategy &amp; Profit Plan</button>
+          <button class="tab-btn" data-tab="creatives">Creatives &amp; Links</button>
+          <button class="tab-btn" data-tab="analytics">Campaign Output &amp; Reach</button>
+        </nav>
+
+        <!-- Tab 1: Overview & Agent Chat -->
+        <div id="tab-overview" class="tab-panel active">
+          <div class="kpi-grid" id="overviewKpis"></div>
+
+          <div class="two-col">
+            <div class="card">
+              <h3>Product &amp; Economics Snapshot</h3>
+              <div id="overviewSummary"></div>
+            </div>
+            <div class="card chat-card">
+              <h3>Agent Activity &amp; Refinement</h3>
+              <div id="agentChatLog" class="chat-log"></div>
+              <form id="refineForm" class="chat-input-row">
+                <input id="refineInput" placeholder="Tell the agent to refine strategy or creatives (e.g. 'Add 15% early-bird offer')..." required />
+                <button type="submit" class="btn btn-primary">Refine</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 2: Strategy & Profit Plan -->
+        <div id="tab-strategy" class="tab-panel">
+          <div class="kpi-grid" id="unitEconGrid"></div>
+          <div class="card" style="margin-bottom:18px;">
+            <h3>Channel Budget &amp; Audience Allocation</h3>
+            <div id="allocationTableWrap"></div>
+          </div>
+          <div class="two-col">
+            <div class="card">
+              <h3>Positioning &amp; Audience Segments</h3>
+              <div id="positioningBlock"></div>
+            </div>
+            <div class="card">
+              <h3>Launch Phases &amp; Profit Levers</h3>
+              <div id="phasesBlock"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab 3: Creatives & Tracking Links -->
+        <div id="tab-creatives" class="tab-panel">
+          <div class="filter-bar" id="creativeFilters"></div>
+          <div id="creativesGrid" class="creatives-grid"></div>
+        </div>
+
+        <!-- Tab 4: Campaign Output & Reach Analytics -->
+        <div id="tab-analytics" class="tab-panel">
+          <div class="analytics-toolbar">
+            <p class="muted">Combines <strong>simulated multi-channel delivery</strong> across your target audience with <strong>real-time tracked clicks &amp; leads</strong> from your tracking links.</p>
+            <div class="header-actions">
+              <button id="refreshAnalyticsBtn" class="btn btn-secondary">↻ Refresh Live Data</button>
+              <button id="resetMetricsBtn" class="btn btn-ghost">Reset Simulation</button>
+            </div>
+          </div>
+
+          <div class="kpi-grid" id="analyticsKpis"></div>
+
+          <div class="two-col">
+            <div class="card">
+              <h3>Audience Funnel (Targeted → Interested → Converted)</h3>
+              <div id="funnelViz"></div>
+            </div>
+            <div class="card">
+              <h3>Live Link Clicks &amp; Interested Leads</h3>
+              <div id="liveEventsList" class="events-list"></div>
+            </div>
+          </div>
+
+          <div class="card" style="margin-top:18px;">
+            <h3>Channel-by-Channel Performance Output</h3>
+            <div id="channelOutputTable"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2>Agent &amp; Free Channel Settings</h2>
+        <button id="closeSettingsBtn" class="btn btn-ghost">✕</button>
+      </div>
+      <p class="muted">Works out-of-the-box with built-in AI strategy, SVG creative studio, and real tracking links. Optionally add a Gemini API key for LLM copywriting or free Gmail SMTP to send real emails.</p>
+      <form id="settingsForm" class="form-grid">
+        <div class="form-group span-2">
+          <label for="setGeminiKey">Gemini API Key (Optional)</label>
+          <input id="setGeminiKey" type="password" placeholder="Leave blank to keep existing or use built-in engine" />
+        </div>
+        <div class="form-group">
+          <label for="setSmtpHost">SMTP Host (e.g. smtp.gmail.com)</label>
+          <input id="setSmtpHost" placeholder="smtp.gmail.com" />
+        </div>
+        <div class="form-group">
+          <label for="setSmtpPort">SMTP Port</label>
+          <input id="setSmtpPort" type="number" value="587" />
+        </div>
+        <div class="form-group">
+          <label for="setSmtpUser">SMTP Username / Email</label>
+          <input id="setSmtpUser" placeholder="you@gmail.com" />
+        </div>
+        <div class="form-group">
+          <label for="setSmtpPass">SMTP App Password</label>
+          <input id="setSmtpPass" type="password" placeholder="16-char App Password" />
+        </div>
+        <div class="form-group span-2">
+          <label for="setSmtpFrom">From Email (optional)</label>
+          <input id="setSmtpFrom" placeholder="you@gmail.com" />
+        </div>
+        <div class="form-actions span-2">
+          <button type="submit" class="btn btn-primary">Save Settings</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
