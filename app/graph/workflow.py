@@ -11,13 +11,14 @@ from langgraph.types import Command, interrupt
 from app.agent.analytics import compute_campaign_analytics, run_analytics_feedback_audit
 from app.agent.creatives import generate_creatives_for_campaign
 from app.agent.planner import build_campaign_strategy, format_currency
-from app.agent.runner import launch_approved_channels, run_campaign_simulation
+from app.agent.runner import launch_approved_channels
 from app.db import db_session, json_loads
 from app.graph.state import CampaignGraphState
 from app.models import ALL_CHANNELS, CampaignCreateRequest
 from app.orm_models import (
     AgentLogRow,
     CampaignRow,
+    CampaignDestinationRow,
     ChannelExecutionRow,
     CreativeRow,
     utc_now_dt,
@@ -36,6 +37,8 @@ def _planning_agent_node(state: CampaignGraphState) -> CampaignGraphState:
         camp = session.get(CampaignRow, campaign_id)
         if camp:
             camp.strategy_json = json.dumps(strategy)
+            camp.target_country_code = req.target_country_code
+            camp.meta_image_url = req.meta_image_url or ""
             camp.current_stage = "creative_agent"
             camp.updated_at = now
         else:
@@ -46,13 +49,24 @@ def _planning_agent_node(state: CampaignGraphState) -> CampaignGraphState:
                 product_description=req.product_description,
                 target_audience_desc=req.target_audience_desc,
                 target_location=req.target_location,
+                target_country_code=req.target_country_code,
+                meta_image_url=req.meta_image_url or "",
                 target_audience_size=req.target_audience_size,
                 currency=req.currency,
                 selling_price=req.selling_price,
                 unit_cost=req.unit_cost,
+                shipping_cost_per_unit=req.shipping_cost_per_unit,
+                fulfillment_cost_per_unit=req.fulfillment_cost_per_unit,
+                payment_processing_fee_percent=req.payment_processing_fee_percent,
+                other_variable_cost_per_unit=req.other_variable_cost_per_unit,
+                one_time_campaign_cost=req.one_time_campaign_cost,
                 marketing_budget=req.marketing_budget,
                 goal_type=req.goal_type,
                 goal_target=req.goal_target,
+                sales_target_units=req.sales_target_units,
+                campaign_duration_days=req.campaign_duration_days,
+                campaign_start_date=req.campaign_start_date,
+                campaign_timezone=req.campaign_timezone,
                 marketing_notes=req.marketing_notes,
                 channels_json=json.dumps(req.channels),
                 strategy_json=json.dumps(strategy),
@@ -65,6 +79,16 @@ def _planning_agent_node(state: CampaignGraphState) -> CampaignGraphState:
             )
             session.add(camp)
             session.flush()
+
+        if req.destination_url:
+            if camp.destination:
+                camp.destination.destination_url = req.destination_url
+            else:
+                camp.destination = CampaignDestinationRow(
+                    destination_url=req.destination_url,
+                )
+        elif camp.destination:
+            camp.destination = None
 
         for item in strategy.get("channel_plan", []):
             ex = (
@@ -102,8 +126,11 @@ def _planning_agent_node(state: CampaignGraphState) -> CampaignGraphState:
                 content=(
                     f"[Planning Agent] Computed unit margin {format_currency(ue['gross_margin_per_unit'], req.currency)} "
                     f"({ue['gross_margin_pct']}%), break-even {ue['break_even_units']} units (ROAS {ue['break_even_roas']}x). "
+                    f"Planned {req.campaign_duration_days} days from {req.campaign_start_date.isoformat()} "
+                    f"({req.campaign_timezone}) with a sales target of {req.sales_target_units or 'not specified'} units. "
                     f"Allocated {format_currency(req.marketing_budget, req.currency)} across {len(req.channels)} channels in "
-                    f"{req.target_location} for {req.target_audience_size:,} audience. Projected conversions: {proj['projected_conversions']:,}."
+                    f"{req.target_location} for {req.target_audience_size:,} audience. "
+                    f"Projected conversions: {proj['projected_conversions']:,}."
                 ),
                 created_at=now,
             )
@@ -189,7 +216,6 @@ def _route_after_approval(state: CampaignGraphState) -> str:
 def _execution_agent_node(state: CampaignGraphState) -> CampaignGraphState:
     campaign_id = state["campaign_id"]
     launch_results = launch_approved_channels(campaign_id)
-    run_campaign_simulation(campaign_id, mode="simulate_full", reach_ratio=0.74)
     return {"launch_results": launch_results, "stage": "analytics_agent"}
 
 
@@ -241,7 +267,15 @@ def start_campaign_workflow(req: CampaignCreateRequest) -> str:
 
 
 def approve_and_launch_workflow(campaign_id: str, approved: bool = True, feedback_notes: str = "") -> dict[str, Any]:
-    """Resume LangGraph checkpoint across Human Approval Gate -> Execution Agent -> Analytics Agent."""
+    """Approve draft preparation; publishing or sending requires a separate integration action."""
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
+        if not camp:
+            raise ValueError("Campaign not found")
+        already_processed = camp.status != "awaiting_approval"
+    if already_processed:
+        return compute_campaign_analytics(campaign_id)
+
     config = {"configurable": {"thread_id": campaign_id}}
     snapshot = MARKETING_GRAPH.get_state(config)
 
@@ -255,7 +289,7 @@ def approve_and_launch_workflow(campaign_id: str, approved: bool = True, feedbac
     # DB-backed fallback if server restarted after plan creation
     if approved:
         launch_approved_channels(campaign_id)
-        return run_campaign_simulation(campaign_id, mode="simulate_full", reach_ratio=0.74)
+        return compute_campaign_analytics(campaign_id)
 
     with db_session() as session:
         camp = session.get(CampaignRow, campaign_id)
@@ -299,13 +333,25 @@ def get_campaign_request_model(camp: CampaignRow) -> CampaignCreateRequest:
         product_description=camp.product_description,
         target_audience_desc=camp.target_audience_desc,
         target_location=camp.target_location,
+        target_country_code=camp.target_country_code,
         target_audience_size=camp.target_audience_size,
+        destination_url=camp.destination.destination_url if camp.destination else None,
+        meta_image_url=camp.meta_image_url or None,
         currency=camp.currency,
         selling_price=camp.selling_price,
         unit_cost=camp.unit_cost,
+        shipping_cost_per_unit=camp.shipping_cost_per_unit,
+        fulfillment_cost_per_unit=camp.fulfillment_cost_per_unit,
+        payment_processing_fee_percent=camp.payment_processing_fee_percent,
+        other_variable_cost_per_unit=camp.other_variable_cost_per_unit,
+        one_time_campaign_cost=camp.one_time_campaign_cost,
         marketing_budget=camp.marketing_budget,
         goal_type=camp.goal_type,
         goal_target=camp.goal_target,
+        sales_target_units=camp.sales_target_units,
+        campaign_duration_days=camp.campaign_duration_days,
+        campaign_start_date=camp.campaign_start_date,
+        campaign_timezone=camp.campaign_timezone,
         marketing_notes=camp.marketing_notes,
         channels=json_loads(camp.channels_json, list(ALL_CHANNELS)),
     )

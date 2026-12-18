@@ -34,12 +34,28 @@
         <div class="page-header">
           <div>
             <h1>Launch a New Marketing Campaign</h1>
-            <p class="muted">Enter product details, pricing, location, and profit/revenue goal. The LangGraph Planning &amp; Creative Agents prepare your strategy, briefs, and UTM links for human approval before launch.</p>
+            <p class="muted">Describe your campaign in plain language or fill out the form. Planning and creative agents prepare everything for your review.</p>
           </div>
-          <button id="fillSampleBtn" class="btn btn-secondary" type="button">Load Sample (5 Lakhs Target)</button>
+          <div class="header-actions">
+            <button id="showBriefChatBtn" class="btn btn-primary hidden" type="button">Describe it to AI</button>
+            <button id="showCampaignFormBtn" class="btn btn-secondary" type="button">Fill out form</button>
+            <button id="fillSampleBtn" class="btn btn-secondary hidden" type="button">Load Sample</button>
+          </div>
         </div>
 
-        <form id="createCampaignForm" class="card form-grid">
+        <section id="briefChatPanel" class="card brief-chat-card" aria-label="Campaign chat">
+          <h3>Tell me about your campaign</h3>
+          <p class="muted">Share the product, price, costs, budget, audience, sales target, duration, and start date in one message. I’ll ask for missing essentials, show assumptions, then prepare the campaign.</p>
+          <div id="briefChatLog" class="brief-chat-log" aria-live="polite">
+            <div class="brief-chat-message agent">Hi! Tell me about the campaign you want to run. Include product price and cost, budget, target units, duration, and start date. You can also include shipping, fulfillment, payment fees, and other costs.</div>
+          </div>
+          <form id="briefChatForm" class="brief-chat-input">
+            <textarea id="briefChatInput" rows="3" required minlength="10" maxlength="4000" placeholder="Describe your campaign in your own words..."></textarea>
+            <button type="submit" id="briefChatSubmitBtn" class="btn btn-primary btn-lg">Send to AI</button>
+          </form>
+        </section>
+
+        <form id="createCampaignForm" class="card form-grid hidden">
           <div class="form-group">
             <label for="campName">Campaign Name</label>
             <input id="campName" required placeholder="e.g. HydroPulse Q1 Launch" />
@@ -55,6 +71,17 @@
             <textarea id="productDesc" rows="3" required placeholder="Describe what the product does, who it helps, and why buyers love it..."></textarea>
           </div>
 
+          <div class="form-group span-2">
+            <label for="destinationUrl">Product or Checkout URL (optional)</label>
+            <input id="destinationUrl" type="url" placeholder="https://yourstore.com/products/your-product" />
+            <div class="muted">Tracking links forward shoppers here with the campaign and creative UTM parameters.</div>
+          </div>
+          <div class="form-group span-2">
+            <label for="metaImageUrl">Public HTTPS Image URL (required for Meta ad drafts)</label>
+            <input id="metaImageUrl" type="url" placeholder="https://yourstore.com/images/product.jpg" />
+            <div class="muted">Meta needs a publicly reachable JPG/PNG image. No image is uploaded by this app.</div>
+          </div>
+
           <div class="form-group">
             <label for="currency">Currency</label>
             <select id="currency">
@@ -66,6 +93,19 @@
           <div class="form-group">
             <label for="targetLocation">Target Location</label>
             <input id="targetLocation" required value="India (Metro & Tier-1 Cities)" placeholder="e.g. Bengaluru, Mumbai & Delhi NCR" />
+          </div>
+          <div class="form-group">
+            <label for="targetCountryCode">Provider Geo Target Country</label>
+            <select id="targetCountryCode">
+              <option value="IN" selected>India</option>
+              <option value="US">United States</option>
+              <option value="GB">United Kingdom</option>
+              <option value="CA">Canada</option>
+              <option value="AU">Australia</option>
+              <option value="AE">United Arab Emirates</option>
+              <option value="SG">Singapore</option>
+            </select>
+            <div class="muted">Ad platforms target this country; the free-text location adds context but does not currently resolve city-level geo targets.</div>
           </div>
 
           <div class="form-group">
@@ -79,9 +119,56 @@
           </div>
 
           <div class="form-group">
+            <label for="salesTargetUnits">Sales Target (units, optional)</label>
+            <input id="salesTargetUnits" type="number" min="1" placeholder="500" />
+          </div>
+
+          <div class="form-group">
+            <label for="campaignDurationDays">Campaign Duration (days)</label>
+            <input id="campaignDurationDays" type="number" min="1" max="3650" value="30" required />
+          </div>
+
+          <div class="form-group">
+            <label for="campaignStartDate">Planned Start Date</label>
+            <input id="campaignStartDate" type="date" required />
+          </div>
+
+          <div class="form-group">
+            <label for="campaignTimezone">Campaign Timezone (IANA)</label>
+            <input id="campaignTimezone" value="Asia/Kolkata" required placeholder="Asia/Kolkata" />
+          </div>
+
+          <div class="form-group">
             <label for="marketingBudget">Marketing Budget</label>
             <input id="marketingBudget" type="number" step="0.01" min="1" required placeholder="150000" />
           </div>
+
+          <details class="form-group span-2 cost-inputs">
+            <summary>Additional costs (enter 0 when none)</summary>
+            <p class="muted">These are included in contribution margin and projected profit. Zero means no additional cost was entered. Taxes and provider per-message fees are not estimated.</p>
+            <div class="form-grid">
+              <div class="form-group">
+                <label for="shippingCostPerUnit">Shipping Cost (per unit)</label>
+                <input id="shippingCostPerUnit" type="number" step="0.01" min="0" value="0" />
+              </div>
+              <div class="form-group">
+                <label for="fulfillmentCostPerUnit">Fulfillment / Packaging (per unit)</label>
+                <input id="fulfillmentCostPerUnit" type="number" step="0.01" min="0" value="0" />
+              </div>
+              <div class="form-group">
+                <label for="paymentProcessingFeePercent">Payment Processing Fee (%)</label>
+                <input id="paymentProcessingFeePercent" type="number" step="0.01" min="0" max="100" value="0" />
+              </div>
+              <div class="form-group">
+                <label for="otherVariableCostPerUnit">Other Variable Cost (per unit)</label>
+                <input id="otherVariableCostPerUnit" type="number" step="0.01" min="0" value="0" />
+              </div>
+              <div class="form-group">
+                <label for="oneTimeCampaignCost">One-time Campaign / Setup Cost</label>
+                <input id="oneTimeCampaignCost" type="number" step="0.01" min="0" value="0" />
+              </div>
+            </div>
+          </details>
 
           <div class="form-group">
             <label for="goalType">Goal Type &amp; Target</label>
@@ -146,7 +233,7 @@
           <div class="header-actions">
             <a id="openLandingLink" href="#" target="_blank" class="btn btn-ghost">↗ Offer Page</a>
             <button id="runPulseBtn" class="btn btn-secondary">+ Simulate Wave</button>
-            <button id="runFullBtn" class="btn btn-primary">▶ Refresh Simulation</button>
+            <button id="runFullBtn" class="btn btn-primary">▶ Run Sandbox Simulation</button>
             <button id="deleteCampBtn" class="btn btn-danger-ghost" title="Delete campaign">🗑</button>
           </div>
         </div>
@@ -158,11 +245,21 @@
         <div id="approvalBanner" class="approval-banner hidden">
           <div>
             <strong>Human Approval Gate (LangGraph Interrupt)</strong>
-            <div class="muted">Review the unit economics, channel budget split, creative briefs, and UTM tracking links before Execution Agent launches.</div>
+            <div class="muted">Review the plan and creative drafts. Approval only prepares paused provider drafts; a separate publish/send step is required before anything goes live.</div>
           </div>
           <div class="header-actions">
             <button id="requestChangesBtn" class="btn btn-ghost">✎ Request Revisions</button>
-            <button id="approveLaunchBtn" class="btn btn-success">✓ Approve &amp; Launch Campaign</button>
+            <button id="approveLaunchBtn" class="btn btn-success">✓ Approve &amp; Prepare Drafts</button>
+          </div>
+        </div>
+        <div id="executionStatusBanner" class="approval-banner hidden">
+          <div>
+            <strong>Execution status</strong>
+            <div id="executionStatusText" class="muted"></div>
+          </div>
+          <div class="header-actions">
+            <button id="retryDraftSetupBtn" class="btn btn-secondary hidden">Retry Unavailable Channels</button>
+            <button id="publishAdsBtn" class="btn btn-success hidden">Publish Ads…</button>
           </div>
         </div>
 
@@ -199,6 +296,11 @@
           <div class="card" style="margin-bottom:18px;">
             <h3>Channel Budget Allocation &amp; Expected Conversions</h3>
             <div id="allocationTableWrap"></div>
+            <div id="projectionAssumptions"></div>
+          </div>
+          <div class="card" style="margin-bottom:18px;">
+            <h3>Cost Inputs &amp; Contribution Margin</h3>
+            <div id="costBreakdown"></div>
           </div>
           <div class="two-col">
             <div class="card">
@@ -214,6 +316,18 @@
 
         <!-- Tab 3: Creative Briefs, Copies & UTM Links -->
         <div id="tab-creatives" class="tab-panel">
+          <div class="card audience-panel">
+            <h3>Consented Audience &amp; Message Delivery</h3>
+            <p class="muted">Import contacts only when you have documented permission for the selected channel. Required CSV columns: <code>email, phone, email_consent, sms_consent, consent_at, consent_source</code>. Use E.164 phone numbers and timezone-aware ISO-8601 consent timestamps. Contacts with no channel consent are excluded.</p>
+            <div class="audience-controls">
+              <input id="audienceCsvFile" type="file" accept=".csv,text/csv" />
+              <button id="importAudienceBtn" class="btn btn-secondary">Import CSV</button>
+              <select id="audienceCreativeSelect" aria-label="Select an email or SMS creative"></select>
+              <label class="check-pill"><input id="audienceSendConfirm" type="checkbox" /> I have permission to contact these opted-in recipients and approve this send.</label>
+              <button id="sendAudienceBtn" class="btn btn-primary">Send Approved Batch</button>
+            </div>
+            <div id="campaignAudienceStatus" class="muted" aria-live="polite"></div>
+          </div>
           <div class="filter-bar" id="creativeFilters"></div>
           <div id="creativesGrid" class="creatives-grid"></div>
         </div>
@@ -221,10 +335,11 @@
         <!-- Tab 4: Analytics, ROAS/CAC & Feedback Loop -->
         <div id="tab-analytics" class="tab-panel">
           <div class="analytics-toolbar">
-            <p class="muted">Tracks targeted vs. actual reach, clicks &amp; engagement, interested leads, conversions, revenue, spend, profit, <strong>ROAS</strong>, and <strong>CAC</strong> — combining provider execution telemetry with live UTM link clicks &amp; leads.</p>
+            <p id="analyticsReportingNote" class="muted"></p>
             <div class="header-actions">
               <button id="runAuditBtn" class="btn btn-secondary">⚡ Run Analytics Audit</button>
-              <button id="applyOptBtn" class="btn btn-success">✓ Apply Recommendations &amp; Re-run</button>
+              <button id="applyOptBtn" class="btn btn-success">✓ Apply to Sandbox Plan</button>
+              <button id="syncPlatformMetricsBtn" class="btn btn-secondary">⇩ Sync Ad Metrics</button>
               <button id="refreshAnalyticsBtn" class="btn btn-ghost">↻ Refresh</button>
               <button id="resetMetricsBtn" class="btn btn-ghost">Reset</button>
             </div>
@@ -247,7 +362,7 @@
               <div id="funnelViz"></div>
             </div>
             <div class="card">
-              <h3>Live UTM Clicks, Leads &amp; Purchases</h3>
+              <h3>Tracked Clicks, Leads &amp; Verified Orders</h3>
               <div id="liveEventsList" class="events-list"></div>
             </div>
           </div>
@@ -280,13 +395,25 @@
           <input id="setMetaAccount" placeholder="act_123456789" />
         </div>
         <div class="form-group">
+          <label for="setMetaPageId">Facebook Page ID (required for Meta ads)</label>
+          <input id="setMetaPageId" placeholder="Page ID" />
+        </div>
+        <div class="form-group">
           <label for="setMetaToken">Meta Access Token (Optional)</label>
           <input id="setMetaToken" type="password" placeholder="EAA..." />
+        </div>
+        <div class="form-group">
+          <label for="setMetaInstagramActorId">Instagram Actor ID (required for Instagram ads)</label>
+          <input id="setMetaInstagramActorId" placeholder="Instagram professional account ID" />
         </div>
 
         <div class="form-group">
           <label for="setGoogleCust">Google Ads Customer ID (Optional)</label>
           <input id="setGoogleCust" placeholder="123-456-7890" />
+        </div>
+        <div class="form-group">
+          <label for="setGoogleLoginCust">Google Ads Manager Login Customer ID (Optional)</label>
+          <input id="setGoogleLoginCust" placeholder="123-456-7890" />
         </div>
         <div class="form-group">
           <label for="setGoogleDev">Google Ads Developer Token (Optional)</label>
@@ -295,6 +422,12 @@
         <div class="form-group span-2">
           <label for="setGoogleToken">Google Ads OAuth Access Token (Optional)</label>
           <input id="setGoogleToken" type="password" placeholder="ya29..." />
+        </div>
+
+        <div class="form-group span-2">
+          <label for="setCommerceWebhookSecret">Commerce Webhook Signing Secret</label>
+          <input id="setCommerceWebhookSecret" type="password" autocomplete="new-password" placeholder="Use a long, random secret" />
+          <div id="commerceWebhookSettingsStatus" class="muted">No paid API is required. Set the same secret in your store's webhook signer.</div>
         </div>
 
         <div class="form-group">
@@ -310,6 +443,10 @@
           <input id="setSmtpUser" placeholder="you@gmail.com" />
         </div>
         <div class="form-group">
+          <label for="setFromEmail">Verified Sender Email</label>
+          <input id="setFromEmail" type="email" placeholder="offers@yourdomain.com" />
+        </div>
+        <div class="form-group">
           <label for="setSmtpPass">SMTP App Password</label>
           <input id="setSmtpPass" type="password" placeholder="16-char App Password" />
         </div>
@@ -317,10 +454,24 @@
           <label for="setSendgridKey">SendGrid API Key (Optional)</label>
           <input id="setSendgridKey" type="password" placeholder="SG...." />
         </div>
+        <div class="form-group span-2">
+          <label for="setSendgridWebhookKey">SendGrid Signed Event Webhook Public Key</label>
+          <textarea id="setSendgridWebhookKey" rows="4" placeholder="-----BEGIN PUBLIC KEY-----"></textarea>
+          <div id="sendgridWebhookSettingsStatus" class="muted">Configure a signed Event Webhook to POST to <code>/api/webhooks/sendgrid/events</code>.</div>
+        </div>
         <div class="form-group">
-          <label for="setTwilioFrom">Twilio From Number (Optional)</label>
+          <label for="setTwilioSid">Twilio Account SID</label>
+          <input id="setTwilioSid" type="password" autocomplete="new-password" placeholder="AC..." />
+        </div>
+        <div class="form-group">
+          <label for="setTwilioAuth">Twilio Auth Token</label>
+          <input id="setTwilioAuth" type="password" autocomplete="new-password" placeholder="Leave blank to keep saved token" />
+        </div>
+        <div class="form-group">
+          <label for="setTwilioFrom">Twilio From Number (E.164)</label>
           <input id="setTwilioFrom" placeholder="+1..." />
         </div>
+        <div id="twilioSettingsStatus" class="muted span-2">SMS status callbacks are attached to each send automatically.</div>
 
         <div class="form-actions span-2">
           <button type="submit" class="btn btn-primary">Save Settings</button>

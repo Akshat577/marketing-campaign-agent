@@ -1,17 +1,28 @@
 from __future__ import annotations
 
+import json
 import random
 from typing import Any
 
 from app.agent.analytics import compute_campaign_analytics, run_analytics_feedback_audit
 from app.agent.planner import CHANNEL_BENCHMARKS
 from app.db import db_session, json_loads
-from app.integrations.providers import dispatch_channel_launch
-from app.orm_models import AgentLogRow, CampaignRow, ChannelExecutionRow, utc_now_dt
+from app.integrations.providers import ProviderDispatchError, dispatch_channel_launch
+from app.orm_models import (
+    AgentLogRow,
+    CampaignRow,
+    ChannelExecutionRow,
+    CreativeRow,
+    utc_now_dt,
+)
 
 
-def launch_approved_channels(campaign_id: str) -> list[dict[str, Any]]:
-    """Invoke Execution Agent adapters for every channel after human approval."""
+def launch_approved_channels(
+    campaign_id: str,
+    *,
+    retry_unavailable_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Prepare drafts/readiness after approval without publishing or sending."""
     with db_session() as session:
         camp = session.get(CampaignRow, campaign_id)
         if not camp:
@@ -22,32 +33,116 @@ def launch_approved_channels(campaign_id: str) -> list[dict[str, Any]]:
             .filter(ChannelExecutionRow.campaign_id == campaign_id)
             .all()
         )
+        creative_rows = (
+            session.query(CreativeRow)
+            .filter(
+                CreativeRow.campaign_id == campaign_id,
+                CreativeRow.is_active.is_(True),
+            )
+            .order_by(CreativeRow.id.asc())
+            .all()
+        )
         results: list[dict[str, Any]] = []
         now = utc_now_dt()
 
         for ex in exec_rows:
-            res = dispatch_channel_launch(
-                channel=ex.channel,
-                campaign_name=camp.name,
-                allocated_budget=float(ex.allocated_budget),
-                target_location=camp.target_location,
-            )
-            ex.execution_mode = res.mode
-            ex.external_campaign_id = res.external_campaign_id
-            ex.status = res.status
+            if retry_unavailable_only and ex.execution_mode not in ("unavailable", "failed"):
+                results.append(
+                    {
+                        "channel": ex.channel,
+                        "provider": ex.channel,
+                        "mode": ex.execution_mode,
+                        "external_campaign_id": ex.external_campaign_id,
+                        "status": ex.status,
+                        "message": "Existing provider result was left unchanged.",
+                    }
+                )
+                continue
+            try:
+                res = dispatch_channel_launch(
+                    channel=ex.channel,
+                    campaign_name=camp.name,
+                    allocated_budget=float(ex.allocated_budget),
+                    target_location=camp.target_location,
+                    campaign_id=camp.id,
+                    target_country_code=camp.target_country_code,
+                    target_audience_desc=camp.target_audience_desc,
+                    destination_url=(
+                        camp.destination.destination_url if camp.destination else ""
+                    ),
+                    meta_image_url=camp.meta_image_url,
+                    campaign_start_date=camp.campaign_start_date,
+                    campaign_duration_days=camp.campaign_duration_days,
+                    campaign_timezone=camp.campaign_timezone,
+                    creatives=[
+                        {
+                            "id": creative.id,
+                            "variant_name": creative.variant_name,
+                            "headline": creative.headline,
+                            "body_text": creative.body_text,
+                            "cta_text": creative.cta_text,
+                            "metadata": json_loads(creative.metadata_json, {}),
+                            "tracking_code": creative.tracking_code,
+                            "utm_params": json_loads(creative.utm_params_json, {}),
+                        }
+                        for creative in creative_rows
+                        if creative.channel == ex.channel
+                    ],
+                )
+                mode = res.mode
+                external_campaign_id = res.external_campaign_id
+                status = res.status
+                message = res.message
+                provider = res.provider_name
+                ex.provider_resources_json = json.dumps(res.provider_resources)
+            except ProviderDispatchError as exc:
+                mode = "failed"
+                external_campaign_id = ""
+                status = "failed"
+                message = str(exc)
+                provider = ex.channel
+
+            ex.execution_mode = mode
+            ex.external_campaign_id = external_campaign_id
+            ex.status = status
             ex.updated_at = now
             results.append(
                 {
                     "channel": ex.channel,
-                    "provider": res.provider_name,
-                    "mode": res.mode,
-                    "external_campaign_id": res.external_campaign_id,
-                    "message": res.message,
+                    "provider": provider,
+                    "mode": mode,
+                    "external_campaign_id": external_campaign_id,
+                    "status": status,
+                    "message": message,
                 }
             )
 
-        camp.status = "running"
-        camp.current_stage = "analytics_agent"
+        ad_rows = [
+            row
+            for row in exec_rows
+            if row.channel in {"meta_facebook", "meta_instagram", "google_ads"}
+        ]
+        ad_drafts_complete = bool(ad_rows) and all(
+            row.execution_mode == "paused_draft"
+            and row.status == "paused_draft_ready"
+            and json_loads(row.provider_resources_json, {}).get("complete") is True
+            for row in ad_rows
+        )
+        if any(result["mode"] == "failed" for result in results):
+            camp.status = "execution_failed"
+            camp.current_stage = "provider_setup"
+        elif ad_drafts_complete:
+            camp.status = "ready_to_publish"
+            camp.current_stage = "awaiting_publish_confirmation"
+        elif ad_rows and any(row.execution_mode == "paused_draft" for row in ad_rows):
+            camp.status = "draft_incomplete"
+            camp.current_stage = "awaiting_publish"
+        elif any(result["mode"] == "provider_ready" for result in results):
+            camp.status = "approved_pending_publish"
+            camp.current_stage = "awaiting_publish"
+        else:
+            camp.status = "approved_requires_setup"
+            camp.current_stage = "provider_setup"
         camp.updated_at = now
 
         session.add(
@@ -56,9 +151,20 @@ def launch_approved_channels(campaign_id: str) -> list[dict[str, Any]]:
                 agent_name="execution_agent",
                 role="agent",
                 content=(
-                    f"Campaign approved and launched across {len(results)} channels "
-                    f"({sum(1 for r in results if r['mode'] == 'live_api')} live API, "
-                    f"{sum(1 for r in results if r['mode'] == 'sandbox_simulation')} sandbox simulation)."
+                    f"Campaign approval recorded. Prepared {sum(1 for r in results if r['mode'] == 'paused_draft')} "
+                    f"paused provider draft(s); {sum(1 for r in results if r['mode'] == 'provider_ready')} "
+                    "provider(s) are ready but have not sent or published anything. "
+                    f"{sum(1 for r in results if r['mode'] in ('unavailable', 'failed'))} channel(s) need setup or repair."
+                    + (
+                        " Channel details: "
+                        + "; ".join(
+                            f"{r['channel']}: {r['message']}"
+                            for r in results
+                            if r["mode"] in ("unavailable", "failed")
+                        )
+                        if any(r["mode"] in ("unavailable", "failed") for r in results)
+                        else ""
+                    )
                 ),
                 created_at=now,
             )
@@ -99,6 +205,8 @@ def run_campaign_simulation(
                 )
                 .first()
             )
+            if existing and existing.execution_mode in ("live_api", "paused_draft"):
+                continue
             if not existing:
                 existing = ChannelExecutionRow(
                     campaign_id=campaign_id,
@@ -110,6 +218,15 @@ def run_campaign_simulation(
                     updated_at=now,
                 )
                 session.add(existing)
+            preserve_provider_state = existing.execution_mode in {
+                "unavailable",
+                "failed",
+                "provider_ready",
+            }
+            if not preserve_provider_state:
+                existing.execution_mode = "sandbox_simulation"
+                existing.external_campaign_id = ""
+                existing.status = "simulated"
 
             # Introduce realistic channel performance variance on initial runs so the
             # Analytics Feedback Agent can meaningfully identify winners vs underperformers.
@@ -158,11 +275,21 @@ def run_campaign_simulation(
                 existing.simulated_leads = leads
                 existing.simulated_conversions = conv
                 existing.spend = spend
-                existing.status = "launched"
                 existing.updated_at = now
 
-        if camp.status not in ("optimized",):
-            camp.status = "running"
+        if camp.status not in (
+            "draft_incomplete",
+            "approved_pending_publish",
+            "approved_requires_setup",
+            "execution_failed",
+            "simulation_optimized",
+            "ready_to_publish",
+            "publish_failed",
+            "partially_published",
+            "publishing",
+            "live",
+        ):
+            camp.status = "simulation"
         camp.current_stage = "analytics_agent"
         camp.updated_at = now
 
@@ -191,7 +318,18 @@ def reset_campaign_metrics(campaign_id: str) -> dict[str, Any]:
                 "updated_at": now,
             }
         )
-        camp.status = "running"
+        if camp.status not in {
+            "approved_pending_publish",
+            "approved_requires_setup",
+            "draft_incomplete",
+            "execution_failed",
+            "ready_to_publish",
+            "publish_failed",
+            "partially_published",
+            "publishing",
+            "live",
+        }:
+            camp.status = "running"
         camp.updated_at = now
 
     return compute_campaign_analytics(campaign_id)

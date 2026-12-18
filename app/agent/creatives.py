@@ -6,7 +6,11 @@ import secrets
 import textwrap
 from typing import Any
 
-from app.agent.llm import generate_json_with_gemini
+from app.agent.llm import (
+    AIConfigurationError,
+    AIExecutionError,
+    generate_json_with_gemini,
+)
 from app.agent.planner import format_currency
 from app.models import CampaignCreateRequest
 
@@ -141,7 +145,6 @@ def build_email_html(
 
 def _make_brief(
     *,
-    channel: str,
     target_persona: str,
     target_location: str,
     angle: str,
@@ -180,17 +183,53 @@ Generate persuasive, platform-native marketing creatives AND creative briefs JSO
 {f'- Optimization Refresh Directives:{chr(10)}{hints_text}' if hints_text else ''}
 - Channels needed: {', '.join(channels)}
 
-Return JSON containing ONLY keys for requested channels:
-- "meta_facebook": list of 2 objects {{ "variant_name", "headline", "body_text", "cta_text", "poster_subcopy", "hashtags", "brief_angle", "brief_visual" }}
-- "meta_instagram": list of 2 objects {{ "variant_name", "headline", "body_text", "cta_text", "poster_subcopy", "hashtags", "brief_angle", "brief_visual" }}
-- "google_ads": list of 2 objects {{ "variant_name", "headlines": [3 strings <=30 chars], "descriptions": [2 strings <=90 chars], "keywords": [5 strings], "display_path", "cta_text", "brief_angle" }}
-- "email": list of 2 objects {{ "variant_name", "subject", "preview_text", "headline", "paragraphs": [2-3 strings], "cta_text", "brief_angle" }}
-- "sms": list of 2 objects {{ "variant_name", "message_body" (max 105 chars so UTM URL fits), "cta_text", "brief_angle" }}
+Return strict JSON containing keys for every requested channel:
+- "meta_facebook": list of 2 objects {{ "variant_name", "headline", "body_text", "cta_text", "poster_subcopy", "hashtags", "brief_angle", "brief_tone", "brief_visual" }}
+- "meta_instagram": list of 2 objects {{ "variant_name", "headline", "body_text", "cta_text", "poster_subcopy", "hashtags", "brief_angle", "brief_tone", "brief_visual" }}
+- "google_ads": list of 2 objects {{ "variant_name", "headlines": [3 strings <=30 chars], "descriptions": [2 strings <=90 chars], "keywords": [5 strings], "display_path", "cta_text", "brief_angle", "brief_tone" }}
+- "email": list of 2 objects {{ "variant_name", "subject", "preview_text", "headline", "paragraphs": [2-3 strings], "cta_text", "brief_angle", "brief_tone" }}
+- "sms": list of 3 objects {{ "variant_name", "message_body" (max 105 chars so UTM URL fits), "cta_text", "brief_angle", "brief_tone" }}
 """
-    ai_creatives = generate_json_with_gemini(
-        llm_prompt,
-        "You are an executive creative director producing conversion-tested briefs and multi-channel ad copy.",
-    ) or {}
+    try:
+        ai_creatives = generate_json_with_gemini(
+            llm_prompt,
+            "You are an executive creative director producing conversion-tested briefs and multi-channel ad copy.",
+            raise_on_error=True,
+        ) or {}
+    except AIConfigurationError:
+        ai_creatives = {}
+
+    if ai_creatives:
+        required_fields = {
+            "meta_facebook": ("headline", "body_text"),
+            "meta_instagram": ("headline", "body_text"),
+            "google_ads": ("headlines", "descriptions"),
+            "email": ("subject", "paragraphs"),
+            "sms": ("message_body",),
+        }
+        for channel in channels:
+            variants = ai_creatives.get(channel)
+            minimum = 2
+            if not isinstance(variants, list) or len(variants) < minimum:
+                raise AIExecutionError(
+                    f"AI Creative Agent returned too few {channel} variants."
+                )
+            for item in variants[:3 if channel == "sms" else 2]:
+                if not isinstance(item, dict):
+                    raise AIExecutionError(
+                        f"AI Creative Agent returned an invalid {channel} variant."
+                    )
+                for field in required_fields[channel]:
+                    value = item.get(field)
+                    if field in {"headlines", "descriptions", "paragraphs"}:
+                        if not isinstance(value, list) or not value:
+                            raise AIExecutionError(
+                                f"AI Creative Agent returned empty {channel} {field}."
+                            )
+                    elif not isinstance(value, str) or not value.strip():
+                        raise AIExecutionError(
+                            f"AI Creative Agent returned empty {channel} {field}."
+                        )
 
     results: list[dict[str, Any]] = []
     hints = optimization_hints or {}
@@ -248,11 +287,10 @@ Return JSON containing ONLY keys for requested channels:
                     "channel": "meta_facebook",
                     "variant_name": variant_name,
                     "creative_brief": _make_brief(
-                        channel="meta_facebook",
                         target_persona=req.target_audience_desc,
                         target_location=req.target_location,
                         angle=str(item.get("brief_angle") or "Problem-solution direct response"),
-                        tone="Confident, benefit-first, trustworthy",
+                        tone=str(item.get("brief_tone") or "Confident, benefit-first, trustworthy"),
                         visual_direction=str(item.get("brief_visual") or "Square 1:1 feed graphic with bold price pill"),
                         kpi_focus="CTR >= 2.2% & Cost per Lead",
                     ),
@@ -326,11 +364,10 @@ Return JSON containing ONLY keys for requested channels:
                     "channel": "meta_instagram",
                     "variant_name": variant_name,
                     "creative_brief": _make_brief(
-                        channel="meta_instagram",
                         target_persona=req.target_audience_desc,
                         target_location=req.target_location,
                         angle=str(item.get("brief_angle") or "Visual lifestyle hook + quick CTA"),
-                        tone="Energetic, crisp, mobile-native",
+                        tone=str(item.get("brief_tone") or "Energetic, crisp, mobile-native"),
                         visual_direction=str(item.get("brief_visual") or "High-contrast Stories/Feed visual card"),
                         kpi_focus="Engagement Rate & CTR >= 2.7%",
                     ),
@@ -406,11 +443,10 @@ Return JSON containing ONLY keys for requested channels:
                     "channel": "google_ads",
                     "variant_name": variant_name,
                     "creative_brief": _make_brief(
-                        channel="google_ads",
                         target_persona=f"Active searchers in {req.target_location}",
                         target_location=req.target_location,
                         angle=str(item.get("brief_angle") or "High-intent keyword-matched RSA copy"),
-                        tone="Direct, factual, high-clarity",
+                        tone=str(item.get("brief_tone") or "Direct, factual, high-clarity"),
                         visual_direction="Google Search SERP Responsive Ad (3 headlines + 2 descriptions)",
                         kpi_focus="CTR >= 4.8% & Conversion Rate",
                     ),
@@ -479,11 +515,10 @@ Return JSON containing ONLY keys for requested channels:
                     "channel": "email",
                     "variant_name": variant_name,
                     "creative_brief": _make_brief(
-                        channel="email",
                         target_persona=req.target_audience_desc,
                         target_location=req.target_location,
                         angle=str(item.get("brief_angle") or "Benefit-led announcement with one-click CTA"),
-                        tone="Warm, persuasive, clear",
+                        tone=str(item.get("brief_tone") or "Warm, persuasive, clear"),
                         visual_direction="Responsive HTML newsletter card with yellow price pill & blue CTA",
                         kpi_focus="Open Rate, Click Rate >= 3.6%, Leads",
                     ),
@@ -507,7 +542,7 @@ Return JSON containing ONLY keys for requested channels:
 
     if "sms" in channels:
         s_hint = hints.get("sms", "")
-        s_variants = ai_creatives.get("sms") or [
+        fallback_sms_variants = [
             {
                 "variant_name": "SMS • Launch Alert" + (" (Refreshed)" if s_hint else ""),
                 "message_body": f"NEW: {req.product_name} launched at {price_str}! Explore:",
@@ -520,8 +555,21 @@ Return JSON containing ONLY keys for requested channels:
                 "cta_text": "Claim Deal",
                 "brief_angle": "Direct offer reminder optimized for <160-char SMS segment",
             },
+            {
+                "variant_name": "SMS • Smart Hydration",
+                "message_body": f"See drink temperature at a glance with {req.product_name}. Shop at {price_str}:",
+                "cta_text": "Shop Now",
+                "brief_angle": "Feature-led reminder emphasizing the LED temperature display",
+            },
         ]
-        for idx, item in enumerate(s_variants[:2]):
+        ai_sms_variants = ai_creatives.get("sms")
+        s_variants = (
+            [item for item in ai_sms_variants if isinstance(item, dict)]
+            if isinstance(ai_sms_variants, list)
+            else []
+        )
+        s_variants = (s_variants + fallback_sms_variants[len(s_variants) :])[:3]
+        for idx, item in enumerate(s_variants):
             variant_name = str(item.get("variant_name") or f"SMS Variant {idx + 1}")
             msg = str(item.get("message_body") or f"{req.product_name} at {price_str}:").strip()
             results.append(
@@ -529,11 +577,10 @@ Return JSON containing ONLY keys for requested channels:
                     "channel": "sms",
                     "variant_name": variant_name,
                     "creative_brief": _make_brief(
-                        channel="sms",
                         target_persona=req.target_audience_desc,
                         target_location=req.target_location,
                         angle=str(item.get("brief_angle") or "Ultra-concise direct-response SMS"),
-                        tone="Crisp, urgent, scannable",
+                        tone=str(item.get("brief_tone") or "Crisp, urgent, scannable"),
                         visual_direction="Single-segment SMS with UTM tracking link",
                         kpi_focus="CTR >= 6.2% & Fast Lead Capture",
                     ),

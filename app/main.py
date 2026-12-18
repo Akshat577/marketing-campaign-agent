@@ -1,24 +1,32 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import html
 import json
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
+from pydantic import ValidationError
+from sqlalchemy import func, or_
+from sqlalchemy.exc import IntegrityError
 
 from app.agent.analytics import (
     apply_optimization_recommendations,
     compute_campaign_analytics,
     run_analytics_feedback_audit,
 )
+from app.agent.campaign_intake import extract_campaign_request
 from app.agent.llm import resolve_gemini_key
 from app.agent.planner import format_currency
 from app.agent.runner import reset_campaign_metrics, run_campaign_simulation
+from app.agent.runner import launch_approved_channels
 from app.db import db_session, init_db, is_postgres_active, json_loads
 from app.graph.workflow import (
     approve_and_launch_workflow,
@@ -30,15 +38,46 @@ from app.integrations.providers import (
     EmailProviderAdapter,
     GoogleAdsAdapter,
     MetaMarketingAdapter,
+    ProviderDispatchError,
     SmsProviderAdapter,
     resolve_provider_settings,
+)
+from app.integrations.performance import (
+    CampaignMetricsSyncError,
+    sync_campaign_platform_metrics,
+)
+from app.integrations.publishing import (
+    CampaignPublishConflict,
+    CampaignPublishError,
+    publish_approved_ad_campaigns,
+)
+from app.integrations.messaging import (
+    ContactCsvError,
+    MessageWebhookError,
+    deliver_campaign_messages,
+    ingest_sendgrid_events,
+    ingest_twilio_status,
+    parse_contact_csv,
+    verify_sendgrid_event_signature,
+    verify_twilio_signature,
+)
+from app.integrations.commerce import (
+    CommerceWebhookError,
+    ingest_commerce_order_event,
+    resolve_commerce_webhook_secret,
+    verify_commerce_webhook_signature,
 )
 from app.models import (
     ALL_CHANNELS,
     CHANNEL_LABELS,
     AgentRefineRequest,
     ApprovalRequest,
+    CampaignBriefRequest,
+    CampaignContactCsvRequest,
     CampaignCreateRequest,
+    CampaignMessageSendRequest,
+    CampaignPublishRequest,
+    CommerceOrderEventRequest,
     LeadSubmitRequest,
     RunCampaignRequest,
     SendEmailRequest,
@@ -47,18 +86,42 @@ from app.models import (
 from app.orm_models import (
     AgentLogRow,
     CampaignRow,
+    CampaignContactRow,
+    CampaignMessageRow,
+    ChannelExecutionRow,
+    CommerceOrderEventRow,
     CreativeRow,
     OptimizationRecommendationRow,
     SettingRow,
     TrackingEventRow,
     utc_now_dt,
 )
+from app.security import (
+    encrypt_setting_value,
+    operator_credentials,
+    validate_security_configuration,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+APPROVED_CAMPAIGN_STATUSES = {
+    "approved_pending_publish",
+    "approved_requires_setup",
+    "draft_incomplete",
+    "execution_failed",
+    "ready_to_publish",
+    "publish_failed",
+    "partially_published",
+    "live",
+    "simulation",
+    "simulation_optimized",
+    "running",
+}
+MAX_MESSAGE_BATCH = 500
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    validate_security_configuration()
     init_db()
     yield
 
@@ -68,6 +131,43 @@ app = FastAPI(
     version="2.0.0",
     lifespan=lifespan,
 )
+
+
+def _is_public_route(path: str) -> bool:
+    return (
+        path == "/api/health"
+        or path.startswith(("/api/webhooks/", "/unsubscribe/", "/t/", "/l/"))
+        or (path.startswith("/api/campaigns/") and path.endswith("/leads"))
+    )
+
+
+@app.middleware("http")
+async def require_operator_auth(request: Request, call_next: Any) -> Response:
+    credentials = operator_credentials()
+    if credentials is None or _is_public_route(request.url.path):
+        return await call_next(request)
+
+    authorization = request.headers.get("Authorization", "")
+    scheme, _, encoded = authorization.partition(" ")
+    if scheme.lower() == "basic" and encoded:
+        try:
+            decoded = base64.b64decode(encoded, validate=True).decode("utf-8")
+            username, separator, password = decoded.partition(":")
+        except (binascii.Error, UnicodeDecodeError, ValueError):
+            username, separator, password = "", "", ""
+        if (
+            separator
+            and secrets.compare_digest(username, credentials[0])
+            and secrets.compare_digest(password, credentials[1])
+        ):
+            return await call_next(request)
+
+    return JSONResponse(
+        status_code=401,
+        content={"detail": "Operator authentication required."},
+        headers={"WWW-Authenticate": 'Basic realm="Marketing Campaign Agent"'},
+    )
+
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -106,6 +206,13 @@ def _serialize_campaign_detail(campaign_id: str, request: Request) -> dict[str, 
             .limit(50)
             .all()
         )
+        commerce_rows = (
+            session.query(CommerceOrderEventRow)
+            .filter(CommerceOrderEventRow.campaign_id == campaign_id)
+            .order_by(CommerceOrderEventRow.id.desc())
+            .limit(50)
+            .all()
+        )
         logs_rows = (
             session.query(AgentLogRow)
             .filter(AgentLogRow.campaign_id == campaign_id)
@@ -117,6 +224,44 @@ def _serialize_campaign_detail(campaign_id: str, request: Request) -> dict[str, 
             .filter(OptimizationRecommendationRow.campaign_id == campaign_id)
             .order_by(OptimizationRecommendationRow.id.desc())
             .limit(30)
+            .all()
+        )
+        total_contacts = (
+            session.query(func.count(CampaignContactRow.id))
+            .filter(CampaignContactRow.campaign_id == campaign_id)
+            .scalar()
+            or 0
+        )
+        email_eligible = (
+            session.query(func.count(CampaignContactRow.id))
+            .filter(
+                CampaignContactRow.campaign_id == campaign_id,
+                CampaignContactRow.email.is_not(None),
+                CampaignContactRow.email_consent.is_(True),
+                CampaignContactRow.email_unsubscribed.is_(False),
+            )
+            .scalar()
+            or 0
+        )
+        sms_eligible = (
+            session.query(func.count(CampaignContactRow.id))
+            .filter(
+                CampaignContactRow.campaign_id == campaign_id,
+                CampaignContactRow.phone.is_not(None),
+                CampaignContactRow.sms_consent.is_(True),
+                CampaignContactRow.sms_unsubscribed.is_(False),
+            )
+            .scalar()
+            or 0
+        )
+        delivery_rows = (
+            session.query(
+                CampaignMessageRow.channel,
+                CampaignMessageRow.status,
+                func.count(CampaignMessageRow.id),
+            )
+            .filter(CampaignMessageRow.campaign_id == campaign_id)
+            .group_by(CampaignMessageRow.channel, CampaignMessageRow.status)
             .all()
         )
 
@@ -156,13 +301,25 @@ def _serialize_campaign_detail(campaign_id: str, request: Request) -> dict[str, 
             "product_description": camp.product_description,
             "target_audience_desc": camp.target_audience_desc,
             "target_location": camp.target_location,
+            "target_country_code": camp.target_country_code,
+            "meta_image_url": camp.meta_image_url or None,
             "target_audience_size": camp.target_audience_size,
+            "destination_url": camp.destination.destination_url if camp.destination else None,
             "currency": camp.currency,
             "selling_price": camp.selling_price,
             "unit_cost": camp.unit_cost,
+            "shipping_cost_per_unit": camp.shipping_cost_per_unit,
+            "fulfillment_cost_per_unit": camp.fulfillment_cost_per_unit,
+            "payment_processing_fee_percent": camp.payment_processing_fee_percent,
+            "other_variable_cost_per_unit": camp.other_variable_cost_per_unit,
+            "one_time_campaign_cost": camp.one_time_campaign_cost,
             "marketing_budget": camp.marketing_budget,
             "goal_type": camp.goal_type,
             "goal_target": camp.goal_target,
+            "sales_target_units": camp.sales_target_units,
+            "campaign_duration_days": camp.campaign_duration_days,
+            "campaign_start_date": camp.campaign_start_date.isoformat(),
+            "campaign_timezone": camp.campaign_timezone,
             "marketing_notes": camp.marketing_notes,
             "channels": json_loads(camp.channels_json, list(ALL_CHANNELS)),
             "strategy": json_loads(camp.strategy_json, {}),
@@ -181,7 +338,11 @@ def _serialize_campaign_detail(campaign_id: str, request: Request) -> dict[str, 
                 "creative_id": r.creative_id,
                 "tracking_code": r.tracking_code,
                 "channel": r.channel,
-                "event_type": r.event_type,
+                "event_type": (
+                    "unverified_purchase_attempt"
+                    if r.event_type == "purchase"
+                    else r.event_type
+                ),
                 "utm_params": json_loads(r.utm_params_json, {}),
                 "lead_name": r.lead_name,
                 "lead_contact": r.lead_contact,
@@ -190,6 +351,27 @@ def _serialize_campaign_detail(campaign_id: str, request: Request) -> dict[str, 
             }
             for r in events_rows
         ]
+        events_list.extend(
+            {
+                "id": f"commerce_{r.id}",
+                "campaign_id": r.campaign_id,
+                "creative_id": r.creative_id,
+                "tracking_code": r.tracking_code,
+                "channel": r.channel,
+                "event_type": f"verified_{r.event_type}",
+                "order_id": r.order_id,
+                "amount": r.amount,
+                "currency": r.currency,
+                "quantity": r.quantity,
+                "utm_params": {},
+                "lead_name": "",
+                "lead_contact": "",
+                "notes": "",
+                "created_at": r.occurred_at.isoformat(),
+            }
+            for r in commerce_rows
+        )
+        events_list.sort(key=lambda event: event["created_at"], reverse=True)
 
         logs_list = [
             {
@@ -228,6 +410,15 @@ def _serialize_campaign_detail(campaign_id: str, request: Request) -> dict[str, 
         "tracking_events": events_list,
         "agent_messages": logs_list,
         "recommendations": recs_list,
+        "audience": {
+            "contacts": total_contacts,
+            "email_eligible": email_eligible,
+            "sms_eligible": sms_eligible,
+            "deliveries": {
+                f"{channel}_{status}": count
+                for channel, status, count in delivery_rows
+            },
+        },
     }
 
 
@@ -253,6 +444,10 @@ def health_check() -> dict[str, Any]:
             "email": EmailProviderAdapter(cfg).is_live_configured,
             "sms": SmsProviderAdapter(cfg).is_live_configured,
         },
+        "sendgrid_event_webhook_configured": bool(
+            cfg.get("sendgrid_event_webhook_public_key", "")
+        ),
+        "commerce_webhook_configured": bool(resolve_commerce_webhook_secret()),
     }
 
 
@@ -266,15 +461,26 @@ def get_settings() -> dict[str, Any]:
         "gemini_key_masked": f"...{gemini_key[-4:]}" if len(gemini_key) >= 4 else "",
         "meta_configured": MetaMarketingAdapter(cfg).is_live_configured,
         "meta_ad_account_id": cfg.get("meta_ad_account_id", ""),
+        "meta_page_id": cfg.get("meta_page_id", ""),
+        "meta_instagram_actor_id": cfg.get("meta_instagram_actor_id", ""),
+        "meta_page_configured": bool(cfg.get("meta_page_id", "")),
+        "meta_instagram_configured": bool(
+            cfg.get("meta_page_id", "") and cfg.get("meta_instagram_actor_id", "")
+        ),
         "google_ads_configured": GoogleAdsAdapter(cfg).is_live_configured,
         "google_ads_customer_id": cfg.get("google_ads_customer_id", ""),
+        "google_ads_login_customer_id": cfg.get("google_ads_login_customer_id", ""),
         "email_configured": EmailProviderAdapter(cfg).is_live_configured,
+        "sendgrid_event_webhook_configured": bool(
+            cfg.get("sendgrid_event_webhook_public_key", "")
+        ),
         "smtp_host": cfg.get("smtp_host", ""),
         "smtp_port": int(cfg.get("smtp_port", "587") or "587"),
         "smtp_username": cfg.get("smtp_username", ""),
         "smtp_from_email": cfg.get("smtp_from_email", ""),
         "sms_configured": SmsProviderAdapter(cfg).is_live_configured,
         "twilio_from_number": cfg.get("twilio_from_number", ""),
+        "commerce_webhook_configured": bool(resolve_commerce_webhook_secret()),
     }
 
 
@@ -286,12 +492,13 @@ def update_settings(payload: SettingsUpdateRequest) -> dict[str, Any]:
         for key, val in data.items():
             if val is not None:
                 val_str = str(val).strip()
+                stored_value = encrypt_setting_value(key, val_str)
                 row = session.get(SettingRow, key)
                 if row:
-                    row.value = val_str
+                    row.value = stored_value
                     row.updated_at = now
                 else:
-                    session.add(SettingRow(key=key, value=val_str, updated_at=now))
+                    session.add(SettingRow(key=key, value=stored_value, updated_at=now))
     return get_settings()
 
 
@@ -329,6 +536,38 @@ def create_campaign(payload: CampaignCreateRequest, request: Request) -> dict[st
     return _serialize_campaign_detail(campaign_id, request)
 
 
+@app.post("/api/campaigns/from-brief")
+def create_campaign_from_brief(
+    payload: CampaignBriefRequest,
+    request: Request,
+) -> dict[str, Any]:
+    if not resolve_gemini_key():
+        raise HTTPException(
+            status_code=503,
+            detail="Configure a Gemini API key in Platform & API Settings to use campaign chat.",
+        )
+    try:
+        campaign_request, missing = extract_campaign_request(payload.brief)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    if missing:
+        fields = ", ".join(missing)
+        return {
+            "status": "needs_details",
+            "message": f"I still need {fields}. Please add those details and send again.",
+        }
+    if campaign_request is None:
+        raise HTTPException(status_code=422, detail="The campaign brief could not be validated.")
+
+    campaign_id = start_campaign_workflow(campaign_request)
+    return {
+        "status": "created",
+        "message": "Thanks, I have enough to start. Planning and creative agents are preparing your campaign for review.",
+        **_serialize_campaign_detail(campaign_id, request),
+    }
+
+
 @app.get("/api/campaigns/{campaign_id}")
 def get_campaign(campaign_id: str, request: Request) -> dict[str, Any]:
     return _serialize_campaign_detail(campaign_id, request)
@@ -340,6 +579,30 @@ def delete_campaign(campaign_id: str) -> dict[str, Any]:
         camp = session.get(CampaignRow, campaign_id)
         if not camp:
             raise HTTPException(status_code=404, detail="Campaign not found")
+        provider_channels = (
+            session.query(ChannelExecutionRow)
+            .filter(
+                ChannelExecutionRow.campaign_id == campaign_id,
+                ChannelExecutionRow.channel.in_(
+                    {"meta_facebook", "meta_instagram", "google_ads"}
+                ),
+                ChannelExecutionRow.execution_mode.in_(
+                    {"paused_draft", "live_api", "failed"}
+                ),
+            )
+            .count()
+        )
+        if (
+            camp.status in {"publishing", "partially_published", "live"}
+            or provider_channels
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "Remove or reconcile provider ad resources in Meta/Google before deleting "
+                    "this campaign; local deletion cannot remove remote ads."
+                ),
+            )
         session.delete(camp)
     return {"deleted": True, "campaign_id": campaign_id}
 
@@ -360,6 +623,393 @@ def approve_campaign(
     return _serialize_campaign_detail(campaign_id, request)
 
 
+@app.post("/api/campaigns/{campaign_id}/audience/import")
+def import_campaign_audience(
+    campaign_id: str,
+    payload: CampaignContactCsvRequest,
+    request: Request,
+) -> dict[str, Any]:
+    try:
+        records, excluded_unconsented, duplicate_rows = parse_contact_csv(
+            payload.csv_text
+        )
+    except ContactCsvError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    imported = 0
+    duplicates = duplicate_rows
+    try:
+        with db_session() as session:
+            if not session.get(CampaignRow, campaign_id):
+                raise HTTPException(status_code=404, detail="Campaign not found")
+
+            for record in records:
+                identity_filters = []
+                if record.email:
+                    identity_filters.append(CampaignContactRow.email == record.email)
+                if record.phone:
+                    identity_filters.append(CampaignContactRow.phone == record.phone)
+                existing = (
+                    session.query(CampaignContactRow.id)
+                    .filter(
+                        CampaignContactRow.campaign_id == campaign_id,
+                        or_(*identity_filters),
+                    )
+                    .first()
+                )
+                if existing:
+                    duplicates += 1
+                    continue
+                session.add(
+                    CampaignContactRow(
+                        id=secrets.token_hex(16),
+                        campaign_id=campaign_id,
+                        name=record.name,
+                        email=record.email,
+                        phone=record.phone,
+                        email_consent=record.email_consent,
+                        sms_consent=record.sms_consent,
+                        consent_at=record.consent_at,
+                        consent_source=record.consent_source,
+                        unsubscribe_token=secrets.token_urlsafe(32),
+                        created_at=utc_now_dt(),
+                    )
+                )
+                imported += 1
+    except IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Some contacts already exist. Re-import the file to safely skip duplicates.",
+        ) from exc
+
+    return {
+        "imported": imported,
+        "duplicates": duplicates,
+        "excluded_unconsented": excluded_unconsented,
+        "audience": _serialize_campaign_detail(campaign_id, request)["audience"],
+    }
+
+
+@app.post("/api/campaigns/{campaign_id}/audience/send")
+def send_campaign_audience(
+    campaign_id: str,
+    payload: CampaignMessageSendRequest,
+    background_tasks: BackgroundTasks,
+    request: Request,
+) -> dict[str, Any]:
+    if not payload.confirmed:
+        raise HTTPException(
+            status_code=409,
+            detail="Confirm the send explicitly before contacting campaign recipients.",
+        )
+
+    cfg = resolve_provider_settings()
+    try:
+        with db_session() as session:
+            campaign = session.get(CampaignRow, campaign_id)
+            if not campaign:
+                raise HTTPException(status_code=404, detail="Campaign not found")
+            if campaign.status not in APPROVED_CAMPAIGN_STATUSES:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Approve this campaign before sending messages.",
+                )
+            creative = (
+                session.query(CreativeRow)
+                .filter(
+                    CreativeRow.id == payload.creative_id,
+                    CreativeRow.campaign_id == campaign_id,
+                    CreativeRow.is_active.is_(True),
+                )
+                .first()
+            )
+            if not creative or creative.channel not in {"email", "sms"}:
+                raise HTTPException(
+                    status_code=404,
+                    detail="An active email or SMS creative for this campaign is required.",
+                )
+            if creative.channel not in json_loads(campaign.channels_json, []):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This channel is not enabled for the campaign.",
+                )
+
+            if creative.channel == "email":
+                adapter = EmailProviderAdapter(cfg)
+                eligible_query = session.query(CampaignContactRow).filter(
+                    CampaignContactRow.campaign_id == campaign_id,
+                    CampaignContactRow.email.is_not(None),
+                    CampaignContactRow.email_consent.is_(True),
+                    CampaignContactRow.email_unsubscribed.is_(False),
+                )
+            else:
+                adapter = SmsProviderAdapter(cfg)
+                eligible_query = session.query(CampaignContactRow).filter(
+                    CampaignContactRow.campaign_id == campaign_id,
+                    CampaignContactRow.phone.is_not(None),
+                    CampaignContactRow.sms_consent.is_(True),
+                    CampaignContactRow.sms_unsubscribed.is_(False),
+                )
+            if not adapter.is_live_configured:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"The {creative.channel} provider is not configured.",
+                )
+
+            eligible_contacts = eligible_query.order_by(CampaignContactRow.created_at).all()
+            if not eligible_contacts:
+                raise HTTPException(
+                    status_code=409,
+                    detail=f"No opted-in {creative.channel} contacts are eligible to receive this message.",
+                )
+
+            existing_contact_ids = {
+                row[0]
+                for row in session.query(CampaignMessageRow.contact_id)
+                .filter(
+                    CampaignMessageRow.campaign_id == campaign_id,
+                    CampaignMessageRow.creative_id == creative.id,
+                    CampaignMessageRow.channel == creative.channel,
+                )
+                .all()
+            }
+            new_message_ids = []
+            for contact in eligible_contacts:
+                if contact.id in existing_contact_ids:
+                    continue
+                message_id = secrets.token_hex(16)
+                session.add(
+                    CampaignMessageRow(
+                        id=message_id,
+                        campaign_id=campaign_id,
+                        contact_id=contact.id,
+                        creative_id=creative.id,
+                        channel=creative.channel,
+                        status="queued",
+                        created_at=utc_now_dt(),
+                        updated_at=utc_now_dt(),
+                    )
+                )
+                new_message_ids.append(message_id)
+                existing_contact_ids.add(contact.id)
+                if len(new_message_ids) >= MAX_MESSAGE_BATCH:
+                    break
+
+            eligible_count = len(eligible_contacts)
+            queued_count = len(new_message_ids)
+            remaining_count = max(0, eligible_count - len(existing_contact_ids))
+            channel = creative.channel
+            base_url = _base_url(request)
+    except IntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="Some recipients were queued by another send request. Check delivery status before retrying.",
+        ) from exc
+
+    if new_message_ids:
+        background_tasks.add_task(
+            deliver_campaign_messages,
+            new_message_ids,
+            base_url,
+        )
+
+    return {
+        "channel": channel,
+        "eligible": eligible_count,
+        "queued": queued_count,
+        "remaining": remaining_count,
+        "message": (
+            "Message batch queued. Provider acceptance is not proof of delivery."
+            if queued_count
+            else "All eligible recipients already have a delivery record for this creative."
+        ),
+    }
+
+
+@app.get("/unsubscribe/{unsubscribe_token}", response_class=HTMLResponse)
+def confirm_email_unsubscribe(unsubscribe_token: str) -> HTMLResponse:
+    with db_session() as session:
+        contact = (
+            session.query(CampaignContactRow)
+            .filter(CampaignContactRow.unsubscribe_token == unsubscribe_token)
+            .first()
+        )
+        if not contact:
+            raise HTTPException(status_code=404, detail="Unsubscribe link not found")
+    return HTMLResponse(
+        "<main><h1>Unsubscribe from campaign email?</h1>"
+        '<form method="post"><button type="submit">Confirm unsubscribe</button></form></main>'
+    )
+
+
+@app.post("/unsubscribe/{unsubscribe_token}", response_class=HTMLResponse)
+def unsubscribe_campaign_email(unsubscribe_token: str) -> HTMLResponse:
+    with db_session() as session:
+        contact = (
+            session.query(CampaignContactRow)
+            .filter(CampaignContactRow.unsubscribe_token == unsubscribe_token)
+            .first()
+        )
+        if not contact:
+            raise HTTPException(status_code=404, detail="Unsubscribe link not found")
+        contact.email_consent = False
+        contact.email_unsubscribed = True
+    return HTMLResponse("<main><h1>You have been unsubscribed.</h1></main>")
+
+
+@app.post("/api/webhooks/twilio/inbound")
+async def receive_twilio_inbound(request: Request) -> Response:
+    cfg = resolve_provider_settings()
+    if not SmsProviderAdapter(cfg).is_live_configured:
+        raise HTTPException(status_code=503, detail="Twilio is not configured.")
+
+    signature = request.headers.get("X-Twilio-Signature", "")
+    form_data = parse_qsl((await request.body()).decode("utf-8"), keep_blank_values=True)
+    if not verify_twilio_signature(
+        request_url=str(request.url),
+        form_fields=form_data,
+        signature=signature,
+        auth_token=cfg["twilio_auth_token"],
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Twilio signature.")
+
+    form = dict(form_data)
+    message_body = form.get("Body", "").strip().upper()
+    sender = form.get("From", "")
+    if message_body in {"STOP", "STOPALL", "UNSUBSCRIBE", "CANCEL", "END", "QUIT"}:
+        with db_session() as session:
+            session.query(CampaignContactRow).filter(
+                CampaignContactRow.phone == sender
+            ).update(
+                {"sms_consent": False, "sms_unsubscribed": True},
+                synchronize_session=False,
+            )
+
+    return Response(content="<Response/>", media_type="application/xml")
+
+
+@app.post("/api/webhooks/twilio/status")
+async def receive_twilio_status(request: Request) -> dict[str, bool]:
+    cfg = resolve_provider_settings()
+    if not SmsProviderAdapter(cfg).is_live_configured:
+        raise HTTPException(status_code=503, detail="Twilio is not configured.")
+    body = await request.body()
+    if len(body) > 32768:
+        raise HTTPException(status_code=413, detail="Twilio callback is too large.")
+    try:
+        form_data = parse_qsl(body.decode("utf-8"), keep_blank_values=True, strict_parsing=True)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid Twilio callback form.") from exc
+    if not verify_twilio_signature(
+        request_url=str(request.url),
+        form_fields=form_data,
+        signature=request.headers.get("X-Twilio-Signature", ""),
+        auth_token=cfg["twilio_auth_token"],
+    ):
+        raise HTTPException(status_code=401, detail="Invalid Twilio signature.")
+    form = dict(form_data)
+    try:
+        matched = ingest_twilio_status(
+            message_sid=form.get("MessageSid", ""),
+            message_status=form.get("MessageStatus", ""),
+            error_code=form.get("ErrorCode", ""),
+            error_message=form.get("ChannelStatusMessage", ""),
+        )
+    except MessageWebhookError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {"accepted": True, "matched": matched}
+
+
+@app.post("/api/webhooks/sendgrid/events")
+async def receive_sendgrid_events(request: Request) -> dict[str, int]:
+    cfg = resolve_provider_settings()
+    public_key = cfg.get("sendgrid_event_webhook_public_key", "")
+    if not public_key:
+        raise HTTPException(
+            status_code=503,
+            detail="SendGrid signed Event Webhook verification is not configured.",
+        )
+    raw_body = await request.body()
+    if len(raw_body) > 2_000_000:
+        raise HTTPException(status_code=413, detail="SendGrid event batch is too large.")
+    if not verify_sendgrid_event_signature(
+        raw_body=raw_body,
+        signature=request.headers.get("X-Twilio-Email-Event-Webhook-Signature", ""),
+        timestamp=request.headers.get("X-Twilio-Email-Event-Webhook-Timestamp", ""),
+        public_key_pem=public_key,
+    ):
+        raise HTTPException(status_code=401, detail="Invalid SendGrid webhook signature.")
+    try:
+        payload = json.loads(raw_body)
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=422, detail="Invalid SendGrid event JSON.") from exc
+    if not isinstance(payload, list) or len(payload) > 1000:
+        raise HTTPException(status_code=422, detail="SendGrid webhook must contain up to 1000 events.")
+    if not all(isinstance(item, dict) for item in payload):
+        raise HTTPException(status_code=422, detail="Invalid SendGrid event in batch.")
+    try:
+        return ingest_sendgrid_events(payload)
+    except MessageWebhookError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.post("/api/campaigns/{campaign_id}/prepare")
+def retry_campaign_draft_preparation(
+    campaign_id: str,
+    request: Request,
+) -> dict[str, Any]:
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
+        if not camp:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        if camp.status not in (
+            "approved_pending_publish",
+            "approved_requires_setup",
+            "draft_incomplete",
+            "execution_failed",
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail="Approve the campaign before retrying provider preparation.",
+            )
+    launch_approved_channels(campaign_id, retry_unavailable_only=True)
+    return _serialize_campaign_detail(campaign_id, request)
+
+
+@app.post("/api/campaigns/{campaign_id}/publish")
+def publish_campaign_ads(
+    campaign_id: str,
+    payload: CampaignPublishRequest,
+    request: Request,
+) -> dict[str, Any]:
+    if not payload.confirmed:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit confirmation is required before publishing ads.",
+        )
+    with db_session() as session:
+        campaign = session.get(CampaignRow, campaign_id)
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+        if payload.campaign_name_confirmation != campaign.name:
+            raise HTTPException(
+                status_code=400,
+                detail="Campaign name confirmation must exactly match the campaign name.",
+            )
+    try:
+        publish_result = publish_approved_ad_campaigns(campaign_id)
+    except CampaignPublishConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except CampaignPublishError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {
+        "publish": publish_result,
+        "campaign_detail": _serialize_campaign_detail(campaign_id, request),
+    }
+
+
 @app.post("/api/campaigns/{campaign_id}/refine")
 def refine_campaign(
     campaign_id: str,
@@ -370,6 +1020,31 @@ def refine_campaign(
         camp = session.get(CampaignRow, campaign_id)
         if not camp:
             raise HTTPException(status_code=404, detail="Campaign not found")
+        prepared_ad_channels = (
+            session.query(ChannelExecutionRow)
+            .filter(
+                ChannelExecutionRow.campaign_id == campaign_id,
+                ChannelExecutionRow.channel.in_(
+                    {"meta_facebook", "meta_instagram", "google_ads"}
+                ),
+                ChannelExecutionRow.execution_mode.in_(
+                    {"paused_draft", "live_api", "failed"}
+                ),
+            )
+            .count()
+        )
+        if prepared_ad_channels or camp.status in {
+            "publishing",
+            "partially_published",
+            "live",
+        }:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    "This campaign has provider ad resources. Pause or reconcile them in Meta/Google "
+                    "and create a new campaign to change the approved ad plan."
+                ),
+            )
         camp.marketing_notes = f"{camp.marketing_notes}\nRefinement: {payload.instruction}".strip()
         camp.updated_at = utc_now_dt()
         session.add(
@@ -414,6 +1089,22 @@ def audit_campaign(campaign_id: str, request: Request) -> dict[str, Any]:
     return _serialize_campaign_detail(campaign_id, request)
 
 
+@app.post("/api/campaigns/{campaign_id}/analytics/sync")
+def sync_campaign_analytics(campaign_id: str, request: Request) -> dict[str, Any]:
+    try:
+        sync_result = sync_campaign_platform_metrics(campaign_id)
+    except ValueError as exc:
+        detail = str(exc)
+        status_code = 404 if detail == "Campaign not found." else 409
+        raise HTTPException(status_code=status_code, detail=detail) from exc
+    except CampaignMetricsSyncError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {
+        "sync": sync_result,
+        "campaign_detail": _serialize_campaign_detail(campaign_id, request),
+    }
+
+
 @app.post("/api/campaigns/{campaign_id}/optimize/apply")
 def apply_campaign_optimization(campaign_id: str, request: Request) -> dict[str, Any]:
     try:
@@ -442,6 +1133,14 @@ def dispatch_email_creative(
     request: Request,
 ) -> dict[str, Any]:
     with db_session() as session:
+        campaign = session.get(CampaignRow, campaign_id)
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+        if campaign.status not in APPROVED_CAMPAIGN_STATUSES:
+            raise HTTPException(
+                status_code=409,
+                detail="Approve the campaign before sending a test email.",
+            )
         row = (
             session.query(CreativeRow)
             .filter(
@@ -468,10 +1167,8 @@ def dispatch_email_creative(
             html_body=html_body,
             plain_body=plain_body,
         )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=400, detail=str(exc))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to send email: {exc}")
+    except (RuntimeError, ProviderDispatchError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 
 @app.get("/api/creatives/{creative_id}/svg")
@@ -512,8 +1209,28 @@ def track_link_click(tracking_code: str, request: Request) -> RedirectResponse:
                 created_at=utc_now_dt(),
             )
         )
-        dest_qs = urlencode({"ref": tracking_code, **utm})
-        dest = f"/l/{creative.campaign_id}?{dest_qs}"
+        campaign = session.get(CampaignRow, creative.campaign_id)
+        destination_url = (
+            campaign.destination.destination_url
+            if campaign and campaign.destination
+            else None
+        )
+        if destination_url:
+            parts = urlsplit(destination_url)
+            query = dict(parse_qsl(parts.query, keep_blank_values=True))
+            query.update({"ref": tracking_code, **utm})
+            dest = urlunsplit(
+                (
+                    parts.scheme,
+                    parts.netloc,
+                    parts.path,
+                    urlencode(query),
+                    parts.fragment,
+                )
+            )
+        else:
+            dest_qs = urlencode({"ref": tracking_code, **utm})
+            dest = f"/l/{creative.campaign_id}?{dest_qs}"
     return RedirectResponse(url=dest, status_code=302)
 
 
@@ -561,6 +1278,27 @@ def submit_lead(campaign_id: str, payload: LeadSubmitRequest, request: Request) 
         channel_name = creative.channel
 
     return {"recorded": True, "intent": payload.intent, "channel": channel_name}
+
+
+@app.post("/api/webhooks/commerce/orders")
+async def receive_commerce_order_event(request: Request) -> dict[str, object]:
+    raw_body = await request.body()
+    if len(raw_body) > 65536:
+        raise HTTPException(status_code=413, detail="Webhook payload is too large.")
+
+    signature = request.headers.get("X-Commerce-Signature", "")
+    try:
+        verify_commerce_webhook_signature(raw_body, signature)
+        event = CommerceOrderEventRequest.model_validate_json(raw_body)
+        return ingest_commerce_order_event(
+            event,
+            raw_body=raw_body,
+            signature=signature,
+        )
+    except CommerceWebhookError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail="Invalid commerce order event payload.") from exc
 
 
 @app.get("/l/{campaign_id}", response_class=HTMLResponse)
@@ -617,15 +1355,15 @@ def render_landing_page(campaign_id: str, ref: str = "") -> HTMLResponse:
       <label>Note (optional)</label>
       <textarea id="leadNotes" rows="2" placeholder="Questions or quantity needed"></textarea>
       <div class="actions">
-        <button type="button" class="btn-primary" onclick="submitIntent('interested')">I'm Interested</button>
-        <button type="button" class="btn-buy" onclick="submitIntent('purchase')">Buy Now ({price_str})</button>
+        <button type="button" class="btn-primary" onclick="submitInterest()">I'm Interested</button>
       </div>
+      <p class="ref">This form records interest only. Purchases are counted only after a verified paid-order event arrives from the commerce webhook.</p>
       <div id="statusBox" class="status"></div>
     </form>
     <div class="ref">Tracking Ref: {ref_safe or 'direct'} • <a href="/" style="color:#60a5fa;">Back to Marketing Dashboard</a></div>
   </div>
   <script>
-    async function submitIntent(intent) {{
+    async function submitInterest() {{
       const name = document.getElementById('leadName').value.trim();
       const contact = document.getElementById('leadContact').value.trim();
       const notes = document.getElementById('leadNotes').value.trim();
@@ -640,16 +1378,13 @@ def render_landing_page(campaign_id: str, ref: str = "") -> HTMLResponse:
           tracking_code: '{ref_safe}',
           lead_name: name,
           lead_contact: contact,
-          notes: notes,
-          intent: intent
+          notes: notes
         }})
       }});
       const box = document.getElementById('statusBox');
       if (res.ok) {{
         box.className = 'status ok';
-        box.textContent = intent === 'purchase'
-          ? 'Purchase conversion logged! Check Analytics to see live ROAS, CAC & Profit update.'
-          : 'Interest recorded! Check Analytics to see this live lead.';
+        box.textContent = 'Interest recorded. This is not a purchase; verified orders arrive from the commerce webhook.';
       }} else {{
         alert('Could not submit right now.');
       }}
