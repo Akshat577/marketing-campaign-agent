@@ -2,38 +2,60 @@ from __future__ import annotations
 
 import html
 import json
-import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator
+from urllib.parse import urlencode
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from app.agent.creatives import generate_creatives_for_campaign
-from app.agent.llm import generate_json_with_gemini, resolve_gemini_key
-from app.agent.planner import build_campaign_strategy, format_currency
-from app.agent.runner import (
+from app.agent.analytics import (
+    apply_optimization_recommendations,
     compute_campaign_analytics,
-    reset_campaign_metrics,
-    resolve_smtp_settings,
-    run_campaign_simulation,
-    send_real_email,
+    run_analytics_feedback_audit,
 )
-from app.db import db_session, init_db, json_loads, utc_now
+from app.agent.llm import resolve_gemini_key
+from app.agent.planner import format_currency
+from app.agent.runner import reset_campaign_metrics, run_campaign_simulation
+from app.db import db_session, init_db, is_postgres_active, json_loads
+from app.graph.workflow import (
+    approve_and_launch_workflow,
+    get_campaign_request_model,
+    re_run_planning_workflow,
+    start_campaign_workflow,
+)
+from app.integrations.providers import (
+    EmailProviderAdapter,
+    GoogleAdsAdapter,
+    MetaMarketingAdapter,
+    SmsProviderAdapter,
+    resolve_provider_settings,
+)
 from app.models import (
     ALL_CHANNELS,
     CHANNEL_LABELS,
     AgentRefineRequest,
+    ApprovalRequest,
     CampaignCreateRequest,
     LeadSubmitRequest,
     RunCampaignRequest,
     SendEmailRequest,
     SettingsUpdateRequest,
 )
+from app.orm_models import (
+    AgentLogRow,
+    CampaignRow,
+    CreativeRow,
+    OptimizationRecommendationRow,
+    SettingRow,
+    TrackingEventRow,
+    utc_now_dt,
+)
 
 STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -42,11 +64,10 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
 
 
 app = FastAPI(
-    title="Autonomous Marketing Campaign Agent",
-    version="1.0.0",
+    title="Autonomous Marketing Campaign Agent (LangGraph)",
+    version="2.0.0",
     lifespan=lifespan,
 )
-
 
 if STATIC_DIR.exists():
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -56,141 +77,157 @@ def _base_url(request: Request) -> str:
     return str(request.base_url).rstrip("/")
 
 
-def _tracking_url(request: Request, tracking_code: str, channel: str, campaign_id: str) -> str:
-    return (
-        f"{_base_url(request)}/t/{tracking_code}"
-        f"?utm_source={channel}&utm_medium=campaign&utm_campaign={campaign_id[:8]}"
-    )
-
-
-def _save_creatives(conn: Any, campaign_id: str, creatives: list[dict[str, Any]]) -> None:
-    now = utc_now()
-    for item in creatives:
-        creative_id = f"cr_{uuid.uuid4().hex[:10]}"
-        conn.execute(
-            """
-            INSERT INTO creatives (
-                id, campaign_id, channel, variant_name, headline, body_text,
-                cta_text, metadata_json, svg_markup, tracking_code, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                creative_id,
-                campaign_id,
-                item["channel"],
-                item["variant_name"],
-                item["headline"],
-                item["body_text"],
-                item["cta_text"],
-                json.dumps(item.get("metadata") or {}),
-                item.get("svg_markup") or "",
-                item["tracking_code"],
-                now,
-            ),
-        )
-
-
-def _init_channel_metrics(conn: Any, campaign_id: str, strategy: dict[str, Any]) -> None:
-    now = utc_now()
-    for item in strategy.get("channel_plan", []):
-        conn.execute(
-            """
-            INSERT INTO channel_metrics (
-                campaign_id, channel, targeted_audience, reached_audience,
-                impressions, simulated_clicks, simulated_interested,
-                simulated_conversions, spend, updated_at
-            ) VALUES (?, ?, ?, 0, 0, 0, 0, 0, 0.0, ?)
-            ON CONFLICT(campaign_id, channel) DO UPDATE SET
-                targeted_audience = excluded.targeted_audience,
-                updated_at = excluded.updated_at
-            """,
-            (campaign_id, item["channel"], int(item["targeted_audience"]), now),
-        )
+def _tracking_url(
+    request: Request,
+    tracking_code: str,
+    utm_params: dict[str, str],
+) -> str:
+    qs = urlencode(utm_params) if utm_params else ""
+    base = f"{_base_url(request)}/t/{tracking_code}"
+    return f"{base}?{qs}" if qs else base
 
 
 def _serialize_campaign_detail(campaign_id: str, request: Request) -> dict[str, Any]:
-    with db_session() as conn:
-        camp = conn.execute(
-            "SELECT * FROM campaigns WHERE id = ?", (campaign_id,)
-        ).fetchone()
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
         if not camp:
             raise HTTPException(status_code=404, detail="Campaign not found")
 
-        creatives_rows = conn.execute(
-            "SELECT * FROM creatives WHERE campaign_id = ? ORDER BY created_at ASC",
-            (campaign_id,),
-        ).fetchall()
-
-        events_rows = conn.execute(
-            """
-            SELECT * FROM tracking_events
-            WHERE campaign_id = ?
-            ORDER BY id DESC
-            LIMIT 50
-            """,
-            (campaign_id,),
-        ).fetchall()
-
-        messages_rows = conn.execute(
-            """
-            SELECT * FROM agent_messages
-            WHERE campaign_id = ?
-            ORDER BY id ASC
-            """,
-            (campaign_id,),
-        ).fetchall()
-
-    creatives = []
-    for row in creatives_rows:
-        t_url = _tracking_url(request, row["tracking_code"], row["channel"], campaign_id)
-        meta = json_loads(row["metadata_json"], {})
-        body_rendered = row["body_text"].replace("{{TRACKING_URL}}", t_url)
-        if meta.get("email_html"):
-            meta["email_html_rendered"] = meta["email_html"].replace("{{TRACKING_URL}}", t_url)
-        creatives.append(
-            {
-                "id": row["id"],
-                "channel": row["channel"],
-                "channel_label": CHANNEL_LABELS.get(row["channel"], row["channel"]),
-                "variant_name": row["variant_name"],
-                "headline": row["headline"],
-                "body_text": body_rendered,
-                "cta_text": row["cta_text"],
-                "metadata": meta,
-                "has_svg": bool(row["svg_markup"]),
-                "svg_markup": row["svg_markup"],
-                "tracking_code": row["tracking_code"],
-                "tracking_url": t_url,
-                "created_at": row["created_at"],
-            }
+        creatives_rows = (
+            session.query(CreativeRow)
+            .filter(CreativeRow.campaign_id == campaign_id, CreativeRow.is_active.is_(True))
+            .order_by(CreativeRow.created_at.asc())
+            .all()
         )
+        events_rows = (
+            session.query(TrackingEventRow)
+            .filter(TrackingEventRow.campaign_id == campaign_id)
+            .order_by(TrackingEventRow.id.desc())
+            .limit(50)
+            .all()
+        )
+        logs_rows = (
+            session.query(AgentLogRow)
+            .filter(AgentLogRow.campaign_id == campaign_id)
+            .order_by(AgentLogRow.id.asc())
+            .all()
+        )
+        recs_rows = (
+            session.query(OptimizationRecommendationRow)
+            .filter(OptimizationRecommendationRow.campaign_id == campaign_id)
+            .order_by(OptimizationRecommendationRow.id.desc())
+            .limit(30)
+            .all()
+        )
+
+        creatives = []
+        for row in creatives_rows:
+            utm_params = json_loads(row.utm_params_json, {})
+            t_url = _tracking_url(request, row.tracking_code, utm_params)
+            meta = json_loads(row.metadata_json, {})
+            brief = json_loads(row.creative_brief_json, {})
+            body_rendered = row.body_text.replace("{{TRACKING_URL}}", t_url)
+            if meta.get("email_html"):
+                meta["email_html_rendered"] = meta["email_html"].replace("{{TRACKING_URL}}", t_url)
+            creatives.append(
+                {
+                    "id": row.id,
+                    "channel": row.channel,
+                    "channel_label": CHANNEL_LABELS.get(row.channel, row.channel),
+                    "variant_name": row.variant_name,
+                    "creative_brief": brief,
+                    "headline": row.headline,
+                    "body_text": body_rendered,
+                    "cta_text": row.cta_text,
+                    "metadata": meta,
+                    "has_svg": bool(row.svg_markup),
+                    "svg_markup": row.svg_markup,
+                    "tracking_code": row.tracking_code,
+                    "utm_params": utm_params,
+                    "tracking_url": t_url,
+                    "created_at": row.created_at.isoformat(),
+                }
+            )
+
+        campaign_dict = {
+            "id": camp.id,
+            "name": camp.name,
+            "product_name": camp.product_name,
+            "product_description": camp.product_description,
+            "target_audience_desc": camp.target_audience_desc,
+            "target_location": camp.target_location,
+            "target_audience_size": camp.target_audience_size,
+            "currency": camp.currency,
+            "selling_price": camp.selling_price,
+            "unit_cost": camp.unit_cost,
+            "marketing_budget": camp.marketing_budget,
+            "goal_type": camp.goal_type,
+            "goal_target": camp.goal_target,
+            "marketing_notes": camp.marketing_notes,
+            "channels": json_loads(camp.channels_json, list(ALL_CHANNELS)),
+            "strategy": json_loads(camp.strategy_json, {}),
+            "status": camp.status,
+            "current_stage": camp.current_stage,
+            "optimization_cycle": camp.optimization_cycle,
+            "created_at": camp.created_at.isoformat(),
+            "updated_at": camp.updated_at.isoformat(),
+            "landing_url": f"{_base_url(request)}/l/{camp.id}",
+        }
+
+        events_list = [
+            {
+                "id": r.id,
+                "campaign_id": r.campaign_id,
+                "creative_id": r.creative_id,
+                "tracking_code": r.tracking_code,
+                "channel": r.channel,
+                "event_type": r.event_type,
+                "utm_params": json_loads(r.utm_params_json, {}),
+                "lead_name": r.lead_name,
+                "lead_contact": r.lead_contact,
+                "notes": r.notes,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in events_rows
+        ]
+
+        logs_list = [
+            {
+                "id": r.id,
+                "agent_name": r.agent_name,
+                "role": r.role,
+                "content": r.content,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in logs_rows
+        ]
+
+        recs_list = [
+            {
+                "id": r.id,
+                "cycle_number": r.cycle_number,
+                "channel": r.channel,
+                "channel_label": CHANNEL_LABELS.get(r.channel, r.channel),
+                "issue_type": r.issue_type,
+                "severity": r.severity,
+                "diagnosis": r.diagnosis,
+                "recommended_action": r.recommended_action,
+                "budget_delta": r.budget_delta,
+                "creative_refresh_hint": r.creative_refresh_hint,
+                "status": r.status,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in recs_rows
+        ]
 
     analytics = compute_campaign_analytics(campaign_id)
     return {
-        "campaign": {
-            "id": camp["id"],
-            "name": camp["name"],
-            "product_name": camp["product_name"],
-            "product_description": camp["product_description"],
-            "target_audience_desc": camp["target_audience_desc"],
-            "target_audience_size": camp["target_audience_size"],
-            "currency": camp["currency"],
-            "selling_price": camp["selling_price"],
-            "unit_cost": camp["unit_cost"],
-            "marketing_budget": camp["marketing_budget"],
-            "profit_goal": camp["profit_goal"],
-            "marketing_notes": camp["marketing_notes"],
-            "channels": json_loads(camp["channels_json"], list(ALL_CHANNELS)),
-            "strategy": json_loads(camp["strategy_json"], {}),
-            "status": camp["status"],
-            "created_at": camp["created_at"],
-            "updated_at": camp["updated_at"],
-            "landing_url": f"{_base_url(request)}/l/{camp['id']}",
-        },
+        "campaign": campaign_dict,
         "creatives": creatives,
         "analytics": analytics,
-        "tracking_events": [dict(r) for r in events_rows],
-        "agent_messages": [dict(r) for r in messages_rows],
+        "tracking_events": events_list,
+        "agent_messages": logs_list,
+        "recommendations": recs_list,
     }
 
 
@@ -204,75 +241,82 @@ def serve_home() -> HTMLResponse:
 
 @app.get("/api/health")
 def health_check() -> dict[str, Any]:
-    smtp_cfg = resolve_smtp_settings()
+    cfg = resolve_provider_settings()
     return {
         "status": "ok",
+        "orchestrator": "langgraph",
+        "db_backend": "postgresql" if is_postgres_active() else "sqlite",
         "gemini_configured": bool(resolve_gemini_key()),
-        "smtp_configured": smtp_cfg["configured"],
+        "providers": {
+            "meta_ads": MetaMarketingAdapter(cfg).is_live_configured,
+            "google_ads": GoogleAdsAdapter(cfg).is_live_configured,
+            "email": EmailProviderAdapter(cfg).is_live_configured,
+            "sms": SmsProviderAdapter(cfg).is_live_configured,
+        },
     }
 
 
 @app.get("/api/settings")
 def get_settings() -> dict[str, Any]:
-    smtp_cfg = resolve_smtp_settings()
+    cfg = resolve_provider_settings()
     gemini_key = resolve_gemini_key()
     return {
+        "db_backend": "postgresql" if is_postgres_active() else "sqlite",
         "gemini_configured": bool(gemini_key),
         "gemini_key_masked": f"...{gemini_key[-4:]}" if len(gemini_key) >= 4 else "",
-        "smtp_host": smtp_cfg["host"],
-        "smtp_port": smtp_cfg["port"],
-        "smtp_username": smtp_cfg["username"],
-        "smtp_from_email": smtp_cfg["from_email"],
-        "smtp_configured": smtp_cfg["configured"],
+        "meta_configured": MetaMarketingAdapter(cfg).is_live_configured,
+        "meta_ad_account_id": cfg.get("meta_ad_account_id", ""),
+        "google_ads_configured": GoogleAdsAdapter(cfg).is_live_configured,
+        "google_ads_customer_id": cfg.get("google_ads_customer_id", ""),
+        "email_configured": EmailProviderAdapter(cfg).is_live_configured,
+        "smtp_host": cfg.get("smtp_host", ""),
+        "smtp_port": int(cfg.get("smtp_port", "587") or "587"),
+        "smtp_username": cfg.get("smtp_username", ""),
+        "smtp_from_email": cfg.get("smtp_from_email", ""),
+        "sms_configured": SmsProviderAdapter(cfg).is_live_configured,
+        "twilio_from_number": cfg.get("twilio_from_number", ""),
     }
 
 
 @app.post("/api/settings")
 def update_settings(payload: SettingsUpdateRequest) -> dict[str, Any]:
-    now = utc_now()
-    updates = {
-        "gemini_api_key": payload.gemini_api_key,
-        "smtp_host": payload.smtp_host,
-        "smtp_port": str(payload.smtp_port) if payload.smtp_port is not None else None,
-        "smtp_username": payload.smtp_username,
-        "smtp_password": payload.smtp_password,
-        "smtp_from_email": payload.smtp_from_email,
-    }
-    with db_session() as conn:
-        for key, val in updates.items():
+    now = utc_now_dt()
+    data = payload.model_dump()
+    with db_session() as session:
+        for key, val in data.items():
             if val is not None:
-                conn.execute(
-                    """
-                    INSERT INTO settings (key, value, updated_at)
-                    VALUES (?, ?, ?)
-                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-                    """,
-                    (key, val.strip(), now),
-                )
+                val_str = str(val).strip()
+                row = session.get(SettingRow, key)
+                if row:
+                    row.value = val_str
+                    row.updated_at = now
+                else:
+                    session.add(SettingRow(key=key, value=val_str, updated_at=now))
     return get_settings()
 
 
 @app.get("/api/campaigns")
 def list_campaigns() -> dict[str, Any]:
-    with db_session() as conn:
-        rows = conn.execute(
-            "SELECT * FROM campaigns ORDER BY created_at DESC"
-        ).fetchall()
+    with db_session() as session:
+        rows = session.query(CampaignRow).order_by(CampaignRow.created_at.desc()).all()
+        camp_ids = [(r.id, r.name, r.product_name, r.target_location, r.currency, r.selling_price, r.target_audience_size, r.marketing_budget, r.status, r.current_stage, r.created_at.isoformat()) for r in rows]
 
     items = []
-    for row in rows:
-        analytics = compute_campaign_analytics(row["id"])
+    for cid, name, prod, loc, cur, price, aud, bud, status, stage, created in camp_ids:
+        analytics = compute_campaign_analytics(cid)
         items.append(
             {
-                "id": row["id"],
-                "name": row["name"],
-                "product_name": row["product_name"],
-                "currency": row["currency"],
-                "selling_price": row["selling_price"],
-                "target_audience_size": row["target_audience_size"],
-                "marketing_budget": row["marketing_budget"],
-                "status": row["status"],
-                "created_at": row["created_at"],
+                "id": cid,
+                "name": name,
+                "product_name": prod,
+                "target_location": loc,
+                "currency": cur,
+                "selling_price": price,
+                "target_audience_size": aud,
+                "marketing_budget": bud,
+                "status": status,
+                "current_stage": stage,
+                "created_at": created,
                 "totals": analytics["totals"],
             }
         )
@@ -281,55 +325,7 @@ def list_campaigns() -> dict[str, Any]:
 
 @app.post("/api/campaigns")
 def create_campaign(payload: CampaignCreateRequest, request: Request) -> dict[str, Any]:
-    campaign_id = f"cmp_{uuid.uuid4().hex[:10]}"
-    strategy = build_campaign_strategy(payload)
-    creatives = generate_creatives_for_campaign(payload, strategy)
-    now = utc_now()
-
-    with db_session() as conn:
-        conn.execute(
-            """
-            INSERT INTO campaigns (
-                id, name, product_name, product_description, target_audience_desc,
-                target_audience_size, currency, selling_price, unit_cost,
-                marketing_budget, profit_goal, marketing_notes, channels_json,
-                strategy_json, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'planned', ?, ?)
-            """,
-            (
-                campaign_id,
-                payload.name,
-                payload.product_name,
-                payload.product_description,
-                payload.target_audience_desc,
-                payload.target_audience_size,
-                payload.currency,
-                payload.selling_price,
-                payload.unit_cost,
-                payload.marketing_budget,
-                payload.profit_goal,
-                payload.marketing_notes,
-                json.dumps(payload.channels),
-                json.dumps(strategy),
-                now,
-                now,
-            ),
-        )
-        _save_creatives(conn, campaign_id, creatives)
-        _init_channel_metrics(conn, campaign_id, strategy)
-
-        proj = strategy["projections"]
-        intro_msg = (
-            f"Campaign plan ready for **{payload.product_name}** targeting **{payload.target_audience_size:,}** people "
-            f"across {len(payload.channels)} channels. Generated {len(creatives)} creatives with live tracking links. "
-            f"Projected reach: **{proj['projected_reached']:,}**, projected interested leads: **{proj['projected_interested']:,}**, "
-            f"projected net profit: **{format_currency(proj['projected_net_profit'], payload.currency)}**."
-        )
-        conn.execute(
-            "INSERT INTO agent_messages (campaign_id, role, content, created_at) VALUES (?, 'agent', ?, ?)",
-            (campaign_id, intro_msg, now),
-        )
-
+    campaign_id = start_campaign_workflow(payload)
     return _serialize_campaign_detail(campaign_id, request)
 
 
@@ -340,11 +336,28 @@ def get_campaign(campaign_id: str, request: Request) -> dict[str, Any]:
 
 @app.delete("/api/campaigns/{campaign_id}")
 def delete_campaign(campaign_id: str) -> dict[str, Any]:
-    with db_session() as conn:
-        cur = conn.execute("DELETE FROM campaigns WHERE id = ?", (campaign_id,))
-        if cur.rowcount == 0:
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
+        if not camp:
             raise HTTPException(status_code=404, detail="Campaign not found")
+        session.delete(camp)
     return {"deleted": True, "campaign_id": campaign_id}
+
+
+@app.post("/api/campaigns/{campaign_id}/approve")
+def approve_campaign(
+    campaign_id: str,
+    payload: ApprovalRequest,
+    request: Request,
+) -> dict[str, Any]:
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
+        if not camp:
+            raise HTTPException(status_code=404, detail="Campaign not found")
+    approve_and_launch_workflow(
+        campaign_id, approved=payload.approved, feedback_notes=payload.feedback_notes
+    )
+    return _serialize_campaign_detail(campaign_id, request)
 
 
 @app.post("/api/campaigns/{campaign_id}/refine")
@@ -353,69 +366,24 @@ def refine_campaign(
     payload: AgentRefineRequest,
     request: Request,
 ) -> dict[str, Any]:
-    with db_session() as conn:
-        camp = conn.execute(
-            "SELECT * FROM campaigns WHERE id = ?", (campaign_id,)
-        ).fetchone()
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
         if not camp:
             raise HTTPException(status_code=404, detail="Campaign not found")
-
-    merged_notes = (
-        f"{camp['marketing_notes']}\nRefinement request: {payload.instruction}".strip()
-    )
-    req_model = CampaignCreateRequest(
-        name=camp["name"],
-        product_name=camp["product_name"],
-        product_description=camp["product_description"],
-        target_audience_desc=camp["target_audience_desc"],
-        target_audience_size=camp["target_audience_size"],
-        currency=camp["currency"],
-        selling_price=camp["selling_price"],
-        unit_cost=camp["unit_cost"],
-        marketing_budget=camp["marketing_budget"],
-        profit_goal=camp["profit_goal"],
-        marketing_notes=merged_notes,
-        channels=json_loads(camp["channels_json"], list(ALL_CHANNELS)),
-    )
-
-    new_strategy = build_campaign_strategy(req_model)
-    new_creatives = generate_creatives_for_campaign(req_model, new_strategy)
-    now = utc_now()
-
-    ai_reply = generate_json_with_gemini(
-        f"Summarize in 2 concise sentences how you updated the campaign strategy and creatives for {camp['product_name']} based on: '{payload.instruction}'. Return JSON {{\"reply\": \"...\"}}.",
-        "You are a concise AI Marketing Agent.",
-    )
-    reply_text = (
-        str(ai_reply.get("reply"))
-        if ai_reply and ai_reply.get("reply")
-        else (
-            f"Updated strategy & regenerated {len(new_creatives)} channel creatives incorporating: "
-            f"\"{payload.instruction}\". All tracking links have been refreshed."
+        camp.marketing_notes = f"{camp.marketing_notes}\nRefinement: {payload.instruction}".strip()
+        camp.updated_at = utc_now_dt()
+        session.add(
+            AgentLogRow(
+                campaign_id=campaign_id,
+                agent_name="human_operator",
+                role="user",
+                content=payload.instruction,
+                created_at=utc_now_dt(),
+            )
         )
-    )
+        req_model = get_campaign_request_model(camp)
 
-    with db_session() as conn:
-        conn.execute(
-            """
-            UPDATE campaigns
-            SET marketing_notes = ?, strategy_json = ?, updated_at = ?
-            WHERE id = ?
-            """,
-            (merged_notes, json.dumps(new_strategy), now, campaign_id),
-        )
-        conn.execute("DELETE FROM creatives WHERE campaign_id = ?", (campaign_id,))
-        _save_creatives(conn, campaign_id, new_creatives)
-        _init_channel_metrics(conn, campaign_id, new_strategy)
-        conn.execute(
-            "INSERT INTO agent_messages (campaign_id, role, content, created_at) VALUES (?, 'user', ?, ?)",
-            (campaign_id, payload.instruction, now),
-        )
-        conn.execute(
-            "INSERT INTO agent_messages (campaign_id, role, content, created_at) VALUES (?, 'agent', ?, ?)",
-            (campaign_id, reply_text, now),
-        )
-
+    re_run_planning_workflow(campaign_id, req_model)
     return _serialize_campaign_detail(campaign_id, request)
 
 
@@ -426,31 +394,35 @@ def run_campaign(
     request: Request,
 ) -> dict[str, Any]:
     try:
-        analytics = run_campaign_simulation(
+        run_campaign_simulation(
             campaign_id, mode=payload.mode, reach_ratio=payload.reach_ratio
         )
     except ValueError:
         raise HTTPException(status_code=404, detail="Campaign not found")
+    except PermissionError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
 
-    totals = analytics["totals"]
-    now = utc_now()
-    with db_session() as conn:
-        camp = conn.execute(
-            "SELECT currency FROM campaigns WHERE id = ?", (campaign_id,)
-        ).fetchone()
-        currency = camp["currency"] if camp else "INR"
-        summary = (
-            f"Campaign execution update ({payload.mode}): Targeted **{totals['targeted_audience']:,}** audience, "
-            f"reached **{totals['reached_audience']:,}** ({totals['reach_pct']}%), "
-            f"**{totals['interested_audience']:,}** showed interest, "
-            f"generating **{totals['conversions']:,}** conversions and "
-            f"**{format_currency(totals['net_profit'], currency)}** net profit."
-        )
-        conn.execute(
-            "INSERT INTO agent_messages (campaign_id, role, content, created_at) VALUES (?, 'agent', ?, ?)",
-            (campaign_id, summary, now),
-        )
+    return _serialize_campaign_detail(campaign_id, request)
 
+
+@app.post("/api/campaigns/{campaign_id}/optimize/audit")
+def audit_campaign(campaign_id: str, request: Request) -> dict[str, Any]:
+    try:
+        run_analytics_feedback_audit(campaign_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Campaign not found")
+    return _serialize_campaign_detail(campaign_id, request)
+
+
+@app.post("/api/campaigns/{campaign_id}/optimize/apply")
+def apply_campaign_optimization(campaign_id: str, request: Request) -> dict[str, Any]:
+    try:
+        apply_optimization_recommendations(campaign_id)
+        run_campaign_simulation(
+            campaign_id, mode="simulate_full", reach_ratio=0.78, optimization_lift=1.18
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     return _serialize_campaign_detail(campaign_id, request)
 
 
@@ -469,28 +441,33 @@ def dispatch_email_creative(
     payload: SendEmailRequest,
     request: Request,
 ) -> dict[str, Any]:
-    with db_session() as conn:
-        row = conn.execute(
-            "SELECT * FROM creatives WHERE id = ? AND campaign_id = ? AND channel = 'email'",
-            (payload.creative_id, campaign_id),
-        ).fetchone()
+    with db_session() as session:
+        row = (
+            session.query(CreativeRow)
+            .filter(
+                CreativeRow.id == payload.creative_id,
+                CreativeRow.campaign_id == campaign_id,
+                CreativeRow.channel == "email",
+            )
+            .first()
+        )
         if not row:
             raise HTTPException(status_code=404, detail="Email creative not found")
+        utm = json_loads(row.utm_params_json, {})
+        meta = json_loads(row.metadata_json, {})
+        t_url = _tracking_url(request, row.tracking_code, utm)
+        html_body = (meta.get("email_html") or row.body_text).replace("{{TRACKING_URL}}", t_url)
+        plain_body = row.body_text.replace("{{TRACKING_URL}}", t_url) + f"\n\nOpen link: {t_url}"
+        subject = meta.get("subject") or row.headline
 
-    t_url = _tracking_url(request, row["tracking_code"], "email", campaign_id)
-    meta = json_loads(row["metadata_json"], {})
-    html_body = (meta.get("email_html") or row["body_text"]).replace("{{TRACKING_URL}}", t_url)
-    plain_body = row["body_text"].replace("{{TRACKING_URL}}", t_url) + f"\n\nOpen link: {t_url}"
-    subject = meta.get("subject") or row["headline"]
-
+    adapter = EmailProviderAdapter(resolve_provider_settings())
     try:
-        result = send_real_email(
+        return adapter.send_email(
             recipient_email=payload.recipient_email,
             subject=subject,
             html_body=html_body,
             plain_body=plain_body,
         )
-        return result
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception as exc:
@@ -499,15 +476,13 @@ def dispatch_email_creative(
 
 @app.get("/api/creatives/{creative_id}/svg")
 def download_creative_svg(creative_id: str) -> Response:
-    with db_session() as conn:
-        row = conn.execute(
-            "SELECT svg_markup, variant_name FROM creatives WHERE id = ?",
-            (creative_id,),
-        ).fetchone()
-        if not row or not row["svg_markup"]:
+    with db_session() as session:
+        row = session.get(CreativeRow, creative_id)
+        if not row or not row.svg_markup:
             raise HTTPException(status_code=404, detail="SVG creative not found")
+        svg = row.svg_markup
     return Response(
-        content=row["svg_markup"],
+        content=svg,
         media_type="image/svg+xml",
         headers={"Content-Disposition": f'inline; filename="{creative_id}.svg"'},
     )
@@ -515,98 +490,93 @@ def download_creative_svg(creative_id: str) -> Response:
 
 @app.get("/t/{tracking_code}")
 def track_link_click(tracking_code: str, request: Request) -> RedirectResponse:
-    with db_session() as conn:
-        creative = conn.execute(
-            "SELECT id, campaign_id, channel FROM creatives WHERE tracking_code = ?",
-            (tracking_code,),
-        ).fetchone()
+    with db_session() as session:
+        creative = (
+            session.query(CreativeRow)
+            .filter(CreativeRow.tracking_code == tracking_code)
+            .first()
+        )
         if not creative:
             raise HTTPException(status_code=404, detail="Tracking link not found")
 
-        conn.execute(
-            """
-            INSERT INTO tracking_events (
-                campaign_id, creative_id, tracking_code, channel, event_type,
-                user_agent, created_at
-            ) VALUES (?, ?, ?, ?, 'click', ?, ?)
-            """,
-            (
-                creative["campaign_id"],
-                creative["id"],
-                tracking_code,
-                creative["channel"],
-                request.headers.get("user-agent", "")[:240],
-                utc_now(),
-            ),
+        utm = json_loads(creative.utm_params_json, {})
+        session.add(
+            TrackingEventRow(
+                campaign_id=creative.campaign_id,
+                creative_id=creative.id,
+                tracking_code=tracking_code,
+                channel=creative.channel,
+                event_type="click",
+                utm_params_json=json.dumps(utm),
+                user_agent=request.headers.get("user-agent", "")[:240],
+                created_at=utc_now_dt(),
+            )
         )
-        dest = f"/l/{creative['campaign_id']}?ref={tracking_code}"
+        dest_qs = urlencode({"ref": tracking_code, **utm})
+        dest = f"/l/{creative.campaign_id}?{dest_qs}"
     return RedirectResponse(url=dest, status_code=302)
 
 
 @app.post("/api/campaigns/{campaign_id}/leads")
 def submit_lead(campaign_id: str, payload: LeadSubmitRequest, request: Request) -> dict[str, Any]:
-    with db_session() as conn:
-        camp = conn.execute(
-            "SELECT id FROM campaigns WHERE id = ?", (campaign_id,)
-        ).fetchone()
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
         if not camp:
             raise HTTPException(status_code=404, detail="Campaign not found")
 
         creative = None
         if payload.tracking_code:
-            creative = conn.execute(
-                "SELECT id, channel, tracking_code FROM creatives WHERE tracking_code = ? AND campaign_id = ?",
-                (payload.tracking_code, campaign_id),
-            ).fetchone()
+            creative = (
+                session.query(CreativeRow)
+                .filter(
+                    CreativeRow.tracking_code == payload.tracking_code,
+                    CreativeRow.campaign_id == campaign_id,
+                )
+                .first()
+            )
         if not creative:
-            creative = conn.execute(
-                "SELECT id, channel, tracking_code FROM creatives WHERE campaign_id = ? LIMIT 1",
-                (campaign_id,),
-            ).fetchone()
-
+            creative = (
+                session.query(CreativeRow)
+                .filter(CreativeRow.campaign_id == campaign_id)
+                .first()
+            )
         if not creative:
             raise HTTPException(status_code=400, detail="No creatives found for campaign")
 
-        conn.execute(
-            """
-            INSERT INTO tracking_events (
-                campaign_id, creative_id, tracking_code, channel, event_type,
-                lead_name, lead_contact, notes, user_agent, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                campaign_id,
-                creative["id"],
-                creative["tracking_code"],
-                creative["channel"],
-                payload.intent,
-                payload.lead_name.strip(),
-                payload.lead_contact.strip(),
-                payload.notes.strip(),
-                request.headers.get("user-agent", "")[:240],
-                utc_now(),
-            ),
+        session.add(
+            TrackingEventRow(
+                campaign_id=campaign_id,
+                creative_id=creative.id,
+                tracking_code=creative.tracking_code,
+                channel=creative.channel,
+                event_type=payload.intent,
+                utm_params_json=creative.utm_params_json,
+                lead_name=payload.lead_name.strip(),
+                lead_contact=payload.lead_contact.strip(),
+                notes=payload.notes.strip(),
+                user_agent=request.headers.get("user-agent", "")[:240],
+                created_at=utc_now_dt(),
+            )
         )
+        channel_name = creative.channel
 
-    return {"recorded": True, "intent": payload.intent, "channel": creative["channel"]}
+    return {"recorded": True, "intent": payload.intent, "channel": channel_name}
 
 
 @app.get("/l/{campaign_id}", response_class=HTMLResponse)
 def render_landing_page(campaign_id: str, ref: str = "") -> HTMLResponse:
-    with db_session() as conn:
-        camp = conn.execute(
-            "SELECT * FROM campaigns WHERE id = ?", (campaign_id,)
-        ).fetchone()
+    with db_session() as session:
+        camp = session.get(CampaignRow, campaign_id)
         if not camp:
             return HTMLResponse("<h1>Campaign Offer Not Found</h1>", status_code=404)
-
-    strategy = json_loads(camp["strategy_json"], {})
-    core_offer = strategy.get("core_offer") or f"Launch Offer: {camp['product_name']}"
-    price_str = format_currency(camp["selling_price"], camp["currency"])
-    ref_safe = html.escape(ref)
-    prod_safe = html.escape(camp["product_name"])
-    desc_safe = html.escape(camp["product_description"])
-    offer_safe = html.escape(core_offer)
+        strategy = json_loads(camp.strategy_json, {})
+        core_offer = strategy.get("core_offer") or f"Launch Offer: {camp.product_name}"
+        price_str = format_currency(camp.selling_price, camp.currency)
+        ref_safe = html.escape(ref)
+        prod_safe = html.escape(camp.product_name)
+        desc_safe = html.escape(camp.product_description)
+        loc_safe = html.escape(camp.target_location)
+        offer_safe = html.escape(core_offer)
 
     page = f"""<!doctype html>
 <html lang="en">
@@ -634,7 +604,7 @@ def render_landing_page(campaign_id: str, ref: str = "") -> HTMLResponse:
 </head>
 <body>
   <div class="card">
-    <span class="badge">Official Campaign Landing Page</span>
+    <span class="badge">Launch Offer • {loc_safe}</span>
     <h1>{prod_safe}</h1>
     <div class="price">{price_str}</div>
     <p><strong>{offer_safe}</strong></p>
@@ -678,8 +648,8 @@ def render_landing_page(campaign_id: str, ref: str = "") -> HTMLResponse:
       if (res.ok) {{
         box.className = 'status ok';
         box.textContent = intent === 'purchase'
-          ? 'Purchase conversion logged! Check the Campaign Analytics tab to see live ROI update.'
-          : 'Interest recorded! Check the Campaign Analytics tab to see this live lead.';
+          ? 'Purchase conversion logged! Check Analytics to see live ROAS, CAC & Profit update.'
+          : 'Interest recorded! Check Analytics to see this live lead.';
       }} else {{
         alert('Could not submit right now.');
       }}

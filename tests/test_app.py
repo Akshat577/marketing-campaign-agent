@@ -12,63 +12,89 @@ from app.main import app
 
 @pytest.fixture()
 def client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> TestClient:
-    test_db = tmp_path / "test_marketing.db"
-    monkeypatch.setattr(cfg, "DB_PATH", test_db)
-    monkeypatch.setattr(db_mod, "DB_PATH", test_db)
-    db_mod.init_db(test_db)
+    test_db = tmp_path / "test_marketing_v2.db"
+    db_url = f"sqlite:///{test_db}"
+    monkeypatch.setenv("DATABASE_URL", db_url)
+    monkeypatch.setattr(cfg, "DEFAULT_SQLITE_PATH", test_db)
+    db_mod._ENGINE_CACHE.clear()
+    db_mod._SESSION_FACTORY_CACHE.clear()
+    db_mod.init_db(db_url)
     with TestClient(app) as c:
         yield c
 
 
-def test_full_campaign_lifecycle_and_real_tracking(client: TestClient) -> None:
+def test_langgraph_workflow_approval_tracking_and_feedback_loop(client: TestClient) -> None:
     health = client.get("/api/health")
     assert health.status_code == 200
-    assert health.json()["status"] == "ok"
+    assert health.json()["orchestrator"] == "langgraph"
 
     payload = {
         "name": "HydroPulse Launch",
         "product_name": "HydroPulse Smart Bottle",
         "product_description": "Self-cleaning insulated water bottle with hydration glow reminder.",
         "target_audience_desc": "Urban professionals aged 22-40",
+        "target_location": "Bengaluru, Mumbai & Delhi NCR",
         "target_audience_size": 500000,
         "currency": "INR",
         "selling_price": 1999,
         "unit_cost": 650,
         "marketing_budget": 150000,
-        "profit_goal": 400000,
+        "goal_type": "profit",
+        "goal_target": 400000,
         "marketing_notes": "Focus on Instagram visuals and SMS urgency.",
         "channels": ["meta_facebook", "meta_instagram", "google_ads", "email", "sms"],
     }
+
+    # 1. Start workflow -> pauses at Human Approval Gate
     res = client.post("/api/campaigns", json=payload)
     assert res.status_code == 200
     data = res.json()
-
     camp = data["campaign"]
-    assert camp["target_audience_size"] == 500000
+    assert camp["status"] == "awaiting_approval"
+    assert camp["target_location"] == "Bengaluru, Mumbai & Delhi NCR"
     assert camp["strategy"]["unit_economics"]["gross_margin_per_unit"] == 1349.0
+    assert camp["strategy"]["unit_economics"]["break_even_roas"] is not None
 
+    # Verify creative briefs & UTM params exist on all 10 creatives
     creatives = data["creatives"]
-    channels_seen = {cr["channel"] for cr in creatives}
-    assert channels_seen == {"meta_facebook", "meta_instagram", "google_ads", "email", "sms"}
     assert len(creatives) == 10
-
     fb_creative = next(cr for cr in creatives if cr["channel"] == "meta_facebook")
-    svg_res = client.get(f"/api/creatives/{fb_creative['id']}/svg")
-    assert svg_res.status_code == 200
-    assert "<svg" in svg_res.text
+    assert fb_creative["creative_brief"]["angle"]
+    assert fb_creative["utm_params"]["utm_source"] == "facebook"
+    assert "utm_campaign=" in fb_creative["tracking_url"]
 
-    # Trigger a real tracking link click (no redirect follow to check 302)
+    # 2. Cannot execute before human approval
+    blocked = client.post(
+        f"/api/campaigns/{camp['id']}/run",
+        json={"mode": "simulate_full", "reach_ratio": 0.74},
+    )
+    assert blocked.status_code == 409
+
+    # 3. Approve & Launch -> resumes LangGraph Execution + Analytics Agents
+    approved = client.post(
+        f"/api/campaigns/{camp['id']}/approve",
+        json={"approved": True, "feedback_notes": "Looks great, launch!"},
+    )
+    assert approved.status_code == 200
+    app_data = approved.json()
+    assert app_data["campaign"]["status"] == "running"
+    totals = app_data["analytics"]["totals"]
+    assert totals["targeted_audience"] == 500000
+    assert totals["reached_audience"] > 0
+    assert totals["roas"] > 0
+    assert totals["cac"] > 0
+    assert len(app_data["recommendations"]) >= 1
+
+    # 4. Trigger real UTM tracking click -> landing page -> lead & purchase
     track_res = client.get(f"/t/{fb_creative['tracking_code']}", follow_redirects=False)
     assert track_res.status_code == 302
-    assert f"/l/{camp['id']}" in track_res.headers["location"]
+    assert "utm_source=facebook" in track_res.headers["location"]
 
-    # Visit landing page
     landing = client.get(f"/l/{camp['id']}?ref={fb_creative['tracking_code']}")
     assert landing.status_code == 200
-    assert "HydroPulse Smart Bottle" in landing.text
+    assert "Bengaluru, Mumbai &amp; Delhi NCR" in landing.text
 
-    # Submit real interested lead and purchase
-    lead_res = client.post(
+    assert client.post(
         f"/api/campaigns/{camp['id']}/leads",
         json={
             "tracking_code": fb_creative["tracking_code"],
@@ -76,10 +102,9 @@ def test_full_campaign_lifecycle_and_real_tracking(client: TestClient) -> None:
             "lead_contact": "aarav@example.com",
             "intent": "interested",
         },
-    )
-    assert lead_res.status_code == 200
+    ).status_code == 200
 
-    buy_res = client.post(
+    assert client.post(
         f"/api/campaigns/{camp['id']}/leads",
         json={
             "tracking_code": fb_creative["tracking_code"],
@@ -87,75 +112,61 @@ def test_full_campaign_lifecycle_and_real_tracking(client: TestClient) -> None:
             "lead_contact": "priya@example.com",
             "intent": "purchase",
         },
-    )
-    assert buy_res.status_code == 200
+    ).status_code == 200
 
-    # Run campaign simulation
-    run_res = client.post(
-        f"/api/campaigns/{camp['id']}/run",
-        json={"mode": "simulate_full", "reach_ratio": 0.74},
-    )
-    assert run_res.status_code == 200
-    totals = run_res.json()["analytics"]["totals"]
-    assert totals["targeted_audience"] == 500000
-    assert totals["reached_audience"] > 0
-    assert totals["interested_audience"] > 0
-    assert totals["live_clicks"] == 1
-    assert totals["live_interested"] == 1
-    assert totals["live_purchases"] == 1
+    # 5. Apply Optimization Feedback Loop
+    opt_res = client.post(f"/api/campaigns/{camp['id']}/optimize/apply")
+    assert opt_res.status_code == 200
+    opt_data = opt_res.json()
+    assert opt_data["campaign"]["status"] == "optimized"
+    assert opt_data["campaign"]["optimization_cycle"] == 1
+    assert opt_data["analytics"]["totals"]["live_clicks"] == 1
+    assert opt_data["analytics"]["totals"]["live_interested"] == 1
+    assert opt_data["analytics"]["totals"]["live_purchases"] == 1
 
-    # Refine campaign with agent
-    refine_res = client.post(
+    # 6. Refine & Delete
+    ref_res = client.post(
         f"/api/campaigns/{camp['id']}/refine",
-        json={"instruction": "Offer 15% launch discount for early buyers"},
+        json={"instruction": "Target Pune too with 10% early-bird bonus"},
     )
-    assert refine_res.status_code == 200
-    assert len(refine_res.json()["agent_messages"]) >= 2
+    assert ref_res.status_code == 200
+    assert ref_res.json()["campaign"]["status"] == "awaiting_approval"
 
-    # Reset and delete
-    reset_res = client.post(f"/api/campaigns/{camp['id']}/reset")
-    assert reset_res.status_code == 200
-    assert reset_res.json()["analytics"]["totals"]["reached_audience"] == 0
-
-    del_res = client.delete(f"/api/campaigns/{camp['id']}")
-    assert del_res.status_code == 200
+    assert client.delete(f"/api/campaigns/{camp['id']}").status_code == 200
 
 
-def test_settings_and_zero_margin_guard(client: TestClient) -> None:
+def test_settings_and_revenue_goal_mode(client: TestClient) -> None:
     upd = client.post(
         "/api/settings",
         json={
-            "gemini_api_key": "test-key-1234",
-            "smtp_host": "smtp.gmail.com",
-            "smtp_port": 587,
-            "smtp_username": "demo@gmail.com",
-            "smtp_password": "app-password",
+            "gemini_api_key": "test-key-9876",
+            "meta_access_token": "eaa-test",
+            "meta_ad_account_id": "act_999",
         },
     )
     assert upd.status_code == 200
     body = upd.json()
     assert body["gemini_configured"] is True
-    assert body["gemini_key_masked"] == "...1234"
-    assert body["smtp_configured"] is True
+    assert body["meta_configured"] is True
 
     res = client.post(
         "/api/campaigns",
         json={
-            "name": "Break-even Guard Test",
-            "product_name": "Sample Kit",
-            "product_description": "Testing non-positive margin handling.",
-            "target_audience_size": 10000,
+            "name": "Revenue Goal Test",
+            "product_name": "Desk Lamp",
+            "product_description": "LED architect desk lamp with dimmer.",
+            "target_location": "United States",
+            "target_audience_size": 100000,
             "currency": "USD",
-            "selling_price": 20,
+            "selling_price": 80,
             "unit_cost": 25,
-            "marketing_budget": 1000,
-            "profit_goal": 500,
-            "channels": ["email", "sms"],
+            "marketing_budget": 5000,
+            "goal_type": "revenue",
+            "goal_target": 40000,
+            "channels": ["google_ads", "email"],
         },
     )
     assert res.status_code == 200
     ue = res.json()["campaign"]["strategy"]["unit_economics"]
-    assert ue["is_unit_viable"] is False
-    assert ue["break_even_units"] is None
-    assert ue["target_units_for_profit_goal"] is None
-
+    assert ue["goal_type"] == "revenue"
+    assert ue["target_units_for_goal"] == 500

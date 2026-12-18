@@ -6,15 +6,14 @@ from typing import Any
 
 from app.config import get_gemini_api_key
 from app.db import db_session
+from app.orm_models import SettingRow
 
 
 def resolve_gemini_key() -> str:
-    with db_session() as conn:
-        row = conn.execute(
-            "SELECT value FROM settings WHERE key = 'gemini_api_key'"
-        ).fetchone()
-        if row and row["value"].strip():
-            return row["value"].strip()
+    with db_session() as session:
+        row = session.get(SettingRow, "gemini_api_key")
+        if row and row.value.strip():
+            return row.value.strip()
     return get_gemini_api_key()
 
 

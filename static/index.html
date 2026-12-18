@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Autonomous Marketing Campaign Agent</title>
+  <title>Autonomous Marketing Campaign Agent • LangGraph</title>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -13,7 +13,7 @@
         <div class="brand-mark">M</div>
         <div>
           <div class="brand-title">MarketAgent AI</div>
-          <div class="brand-sub">Autonomous Campaign Studio</div>
+          <div class="brand-sub">LangGraph Multi-Agent Suite</div>
         </div>
       </div>
 
@@ -24,7 +24,7 @@
 
       <div class="sidebar-footer">
         <div id="engineStatus" class="engine-status"></div>
-        <button id="openSettingsBtn" class="btn btn-ghost btn-block">⚙ API &amp; Free SMTP Settings</button>
+        <button id="openSettingsBtn" class="btn btn-ghost btn-block">⚙ Platform &amp; API Settings</button>
       </div>
     </aside>
 
@@ -34,13 +34,13 @@
         <div class="page-header">
           <div>
             <h1>Launch a New Marketing Campaign</h1>
-            <p class="muted">Give your product, pricing, cost, and audience target. The agent plans the campaign, generates multi-channel creatives with live tracking links, and models &amp; tracks reach, interest, and profit.</p>
+            <p class="muted">Enter product details, pricing, location, and profit/revenue goal. The LangGraph Planning &amp; Creative Agents prepare your strategy, briefs, and UTM links for human approval before launch.</p>
           </div>
           <button id="fillSampleBtn" class="btn btn-secondary" type="button">Load Sample (5 Lakhs Target)</button>
         </div>
 
         <form id="createCampaignForm" class="card form-grid">
-          <div class="form-group span-2">
+          <div class="form-group">
             <label for="campName">Campaign Name</label>
             <input id="campName" required placeholder="e.g. HydroPulse Q1 Launch" />
           </div>
@@ -48,6 +48,11 @@
           <div class="form-group">
             <label for="productName">Product Name</label>
             <input id="productName" required placeholder="e.g. HydroPulse Smart Bottle" />
+          </div>
+
+          <div class="form-group span-2">
+            <label for="productDesc">Product Description &amp; Key Value</label>
+            <textarea id="productDesc" rows="3" required placeholder="Describe what the product does, who it helps, and why buyers love it..."></textarea>
           </div>
 
           <div class="form-group">
@@ -58,9 +63,9 @@
             </select>
           </div>
 
-          <div class="form-group span-2">
-            <label for="productDesc">Product Description &amp; Key Value</label>
-            <textarea id="productDesc" rows="3" required placeholder="Describe what the product does, who it helps, and why buyers love it..."></textarea>
+          <div class="form-group">
+            <label for="targetLocation">Target Location</label>
+            <input id="targetLocation" required value="India (Metro & Tier-1 Cities)" placeholder="e.g. Bengaluru, Mumbai & Delhi NCR" />
           </div>
 
           <div class="form-group">
@@ -79,8 +84,14 @@
           </div>
 
           <div class="form-group">
-            <label for="profitGoal">Target Net Profit Goal</label>
-            <input id="profitGoal" type="number" step="0.01" min="0" required placeholder="400000" />
+            <label for="goalType">Goal Type &amp; Target</label>
+            <div class="split-input">
+              <select id="goalType">
+                <option value="profit" selected>Net Profit Target</option>
+                <option value="revenue">Revenue Target</option>
+              </select>
+              <input id="goalTarget" type="number" step="0.01" min="0" required placeholder="400000" />
+            </div>
           </div>
 
           <div class="form-group">
@@ -110,12 +121,12 @@
           </div>
 
           <div class="form-group span-2">
-            <label for="marketingNotes">How You Want to Market It (Agent Instructions)</label>
+            <label for="marketingNotes">Marketing Instructions for Agents</label>
             <textarea id="marketingNotes" rows="2" placeholder="e.g. Highlight daily convenience, launch discount, strong urgency on Instagram and SMS..."></textarea>
           </div>
 
           <div class="form-actions span-2">
-            <button type="submit" id="createSubmitBtn" class="btn btn-primary btn-lg">Plan Campaign &amp; Generate Creatives</button>
+            <button type="submit" id="createSubmitBtn" class="btn btn-primary btn-lg">Run Planning &amp; Creative Agents</button>
           </div>
         </form>
       </section>
@@ -125,97 +136,124 @@
         <div class="page-header">
           <div>
             <div class="header-badges">
-              <span id="campStatusBadge" class="status-badge">planned</span>
-              <span id="campSourceBadge" class="source-badge">built-in-strategist</span>
+              <span id="campStatusBadge" class="status-badge">awaiting_approval</span>
+              <span id="campSourceBadge" class="source-badge">langgraph</span>
+              <span id="campCycleBadge" class="source-badge">cycle #0</span>
             </div>
             <h1 id="campTitle">Campaign</h1>
             <p id="campSubtitle" class="muted"></p>
           </div>
           <div class="header-actions">
-            <a id="openLandingLink" href="#" target="_blank" class="btn btn-ghost">↗ Open Offer Page</a>
+            <a id="openLandingLink" href="#" target="_blank" class="btn btn-ghost">↗ Offer Page</a>
             <button id="runPulseBtn" class="btn btn-secondary">+ Simulate Wave</button>
-            <button id="runFullBtn" class="btn btn-primary">▶ Run Campaign</button>
+            <button id="runFullBtn" class="btn btn-primary">▶ Refresh Simulation</button>
             <button id="deleteCampBtn" class="btn btn-danger-ghost" title="Delete campaign">🗑</button>
           </div>
         </div>
 
+        <!-- LangGraph Multi-Agent Stepper -->
+        <div id="agentStepper" class="stepper"></div>
+
+        <!-- Human-in-the-Loop Approval Banner -->
+        <div id="approvalBanner" class="approval-banner hidden">
+          <div>
+            <strong>Human Approval Gate (LangGraph Interrupt)</strong>
+            <div class="muted">Review the unit economics, channel budget split, creative briefs, and UTM tracking links before Execution Agent launches.</div>
+          </div>
+          <div class="header-actions">
+            <button id="requestChangesBtn" class="btn btn-ghost">✎ Request Revisions</button>
+            <button id="approveLaunchBtn" class="btn btn-success">✓ Approve &amp; Launch Campaign</button>
+          </div>
+        </div>
+
         <nav class="tabs">
-          <button class="tab-btn active" data-tab="overview">Overview &amp; Agent</button>
-          <button class="tab-btn" data-tab="strategy">Strategy &amp; Profit Plan</button>
-          <button class="tab-btn" data-tab="creatives">Creatives &amp; Links</button>
-          <button class="tab-btn" data-tab="analytics">Campaign Output &amp; Reach</button>
+          <button class="tab-btn active" data-tab="overview">Overview &amp; Agent Logs</button>
+          <button class="tab-btn" data-tab="strategy">Planning Agent &amp; Margins</button>
+          <button class="tab-btn" data-tab="creatives">Creative Briefs &amp; UTM Links</button>
+          <button class="tab-btn" data-tab="analytics">Analytics, ROAS/CAC &amp; Feedback Loop</button>
         </nav>
 
-        <!-- Tab 1: Overview & Agent Chat -->
+        <!-- Tab 1: Overview & Agent Logs -->
         <div id="tab-overview" class="tab-panel active">
           <div class="kpi-grid" id="overviewKpis"></div>
 
           <div class="two-col">
             <div class="card">
-              <h3>Product &amp; Economics Snapshot</h3>
+              <h3>Campaign &amp; Product Snapshot</h3>
               <div id="overviewSummary"></div>
             </div>
             <div class="card chat-card">
-              <h3>Agent Activity &amp; Refinement</h3>
+              <h3>LangGraph Agent Logs &amp; Operator Refinement</h3>
               <div id="agentChatLog" class="chat-log"></div>
               <form id="refineForm" class="chat-input-row">
-                <input id="refineInput" placeholder="Tell the agent to refine strategy or creatives (e.g. 'Add 15% early-bird offer')..." required />
-                <button type="submit" class="btn btn-primary">Refine</button>
+                <input id="refineInput" placeholder="Instruct agents to revise plan/creatives (e.g. 'Focus on Bengaluru & offer 15% launch discount')..." required />
+                <button type="submit" class="btn btn-primary">Re-Plan</button>
               </form>
             </div>
           </div>
         </div>
 
-        <!-- Tab 2: Strategy & Profit Plan -->
+        <!-- Tab 2: Strategy & Unit Economics -->
         <div id="tab-strategy" class="tab-panel">
           <div class="kpi-grid" id="unitEconGrid"></div>
           <div class="card" style="margin-bottom:18px;">
-            <h3>Channel Budget &amp; Audience Allocation</h3>
+            <h3>Channel Budget Allocation &amp; Expected Conversions</h3>
             <div id="allocationTableWrap"></div>
           </div>
           <div class="two-col">
             <div class="card">
-              <h3>Positioning &amp; Audience Segments</h3>
+              <h3>Audience &amp; Geo Targeting Strategy</h3>
               <div id="positioningBlock"></div>
             </div>
             <div class="card">
-              <h3>Launch Phases &amp; Profit Levers</h3>
+              <h3>Rollout Phases &amp; Profit Levers</h3>
               <div id="phasesBlock"></div>
             </div>
           </div>
         </div>
 
-        <!-- Tab 3: Creatives & Tracking Links -->
+        <!-- Tab 3: Creative Briefs, Copies & UTM Links -->
         <div id="tab-creatives" class="tab-panel">
           <div class="filter-bar" id="creativeFilters"></div>
           <div id="creativesGrid" class="creatives-grid"></div>
         </div>
 
-        <!-- Tab 4: Campaign Output & Reach Analytics -->
+        <!-- Tab 4: Analytics, ROAS/CAC & Feedback Loop -->
         <div id="tab-analytics" class="tab-panel">
           <div class="analytics-toolbar">
-            <p class="muted">Combines <strong>simulated multi-channel delivery</strong> across your target audience with <strong>real-time tracked clicks &amp; leads</strong> from your tracking links.</p>
+            <p class="muted">Tracks targeted vs. actual reach, clicks &amp; engagement, interested leads, conversions, revenue, spend, profit, <strong>ROAS</strong>, and <strong>CAC</strong> — combining provider execution telemetry with live UTM link clicks &amp; leads.</p>
             <div class="header-actions">
-              <button id="refreshAnalyticsBtn" class="btn btn-secondary">↻ Refresh Live Data</button>
-              <button id="resetMetricsBtn" class="btn btn-ghost">Reset Simulation</button>
+              <button id="runAuditBtn" class="btn btn-secondary">⚡ Run Analytics Audit</button>
+              <button id="applyOptBtn" class="btn btn-success">✓ Apply Recommendations &amp; Re-run</button>
+              <button id="refreshAnalyticsBtn" class="btn btn-ghost">↻ Refresh</button>
+              <button id="resetMetricsBtn" class="btn btn-ghost">Reset</button>
             </div>
           </div>
 
-          <div class="kpi-grid" id="analyticsKpis"></div>
+          <div class="kpi-grid-3" id="analyticsKpis"></div>
+
+          <!-- Feedback Loop Panel -->
+          <div class="card feedback-card" style="margin-bottom:18px;">
+            <div class="card-head-row">
+              <h3>Analytics Feedback Loop — Optimization Recommendations</h3>
+              <span id="optCycleLabel" class="muted"></span>
+            </div>
+            <div id="recommendationsList" class="recs-list"></div>
+          </div>
 
           <div class="two-col">
             <div class="card">
-              <h3>Audience Funnel (Targeted → Interested → Converted)</h3>
+              <h3>Conversion Funnel (Targeted → Conversions)</h3>
               <div id="funnelViz"></div>
             </div>
             <div class="card">
-              <h3>Live Link Clicks &amp; Interested Leads</h3>
+              <h3>Live UTM Clicks, Leads &amp; Purchases</h3>
               <div id="liveEventsList" class="events-list"></div>
             </div>
           </div>
 
           <div class="card" style="margin-top:18px;">
-            <h3>Channel-by-Channel Performance Output</h3>
+            <h3>Channel Execution, ROAS &amp; CAC Breakdown</h3>
             <div id="channelOutputTable"></div>
           </div>
         </div>
@@ -225,17 +263,40 @@
 
   <!-- Settings Modal -->
   <div id="settingsModal" class="modal hidden">
-    <div class="modal-card">
+    <div class="modal-card modal-wide">
       <div class="modal-header">
-        <h2>Agent &amp; Free Channel Settings</h2>
+        <h2>Platform, LLM &amp; Provider API Settings</h2>
         <button id="closeSettingsBtn" class="btn btn-ghost">✕</button>
       </div>
-      <p class="muted">Works out-of-the-box with built-in AI strategy, SVG creative studio, and real tracking links. Optionally add a Gemini API key for LLM copywriting or free Gmail SMTP to send real emails.</p>
+      <p id="settingsDbInfo" class="muted"></p>
       <form id="settingsForm" class="form-grid">
         <div class="form-group span-2">
-          <label for="setGeminiKey">Gemini API Key (Optional)</label>
-          <input id="setGeminiKey" type="password" placeholder="Leave blank to keep existing or use built-in engine" />
+          <label for="setGeminiKey">Gemini API Key (LLM Reasoning &amp; Creative Generation)</label>
+          <input id="setGeminiKey" type="password" placeholder="Leave blank to keep existing or use built-in strategist" />
         </div>
+
+        <div class="form-group">
+          <label for="setMetaAccount">Meta Ad Account ID (Optional)</label>
+          <input id="setMetaAccount" placeholder="act_123456789" />
+        </div>
+        <div class="form-group">
+          <label for="setMetaToken">Meta Access Token (Optional)</label>
+          <input id="setMetaToken" type="password" placeholder="EAA..." />
+        </div>
+
+        <div class="form-group">
+          <label for="setGoogleCust">Google Ads Customer ID (Optional)</label>
+          <input id="setGoogleCust" placeholder="123-456-7890" />
+        </div>
+        <div class="form-group">
+          <label for="setGoogleDev">Google Ads Developer Token (Optional)</label>
+          <input id="setGoogleDev" type="password" placeholder="Developer token" />
+        </div>
+        <div class="form-group span-2">
+          <label for="setGoogleToken">Google Ads OAuth Access Token (Optional)</label>
+          <input id="setGoogleToken" type="password" placeholder="ya29..." />
+        </div>
+
         <div class="form-group">
           <label for="setSmtpHost">SMTP Host (e.g. smtp.gmail.com)</label>
           <input id="setSmtpHost" placeholder="smtp.gmail.com" />
@@ -252,10 +313,15 @@
           <label for="setSmtpPass">SMTP App Password</label>
           <input id="setSmtpPass" type="password" placeholder="16-char App Password" />
         </div>
-        <div class="form-group span-2">
-          <label for="setSmtpFrom">From Email (optional)</label>
-          <input id="setSmtpFrom" placeholder="you@gmail.com" />
+        <div class="form-group">
+          <label for="setSendgridKey">SendGrid API Key (Optional)</label>
+          <input id="setSendgridKey" type="password" placeholder="SG...." />
         </div>
+        <div class="form-group">
+          <label for="setTwilioFrom">Twilio From Number (Optional)</label>
+          <input id="setTwilioFrom" placeholder="+1..." />
+        </div>
+
         <div class="form-actions span-2">
           <button type="submit" class="btn btn-primary">Save Settings</button>
         </div>

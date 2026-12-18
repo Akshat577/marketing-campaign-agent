@@ -13,7 +13,7 @@ function showToast(msg) {
   el.textContent = msg;
   el.classList.remove("hidden");
   clearTimeout(window.__toastTimer);
-  window.__toastTimer = setTimeout(() => el.classList.add("hidden"), 3200);
+  window.__toastTimer = setTimeout(() => el.classList.add("hidden"), 3400);
 }
 
 function fmtCurrency(amount, currency = "INR") {
@@ -62,8 +62,9 @@ async function loadHealthAndList() {
     api("/api/health"),
     api("/api/campaigns"),
   ]);
+  const liveCount = Object.values(health.providers || {}).filter(Boolean).length;
   $("engineStatus").textContent =
-    `Planner: ${health.gemini_configured ? "Gemini LLM + Built-in" : "Built-in Strategist"} • Email: ${health.smtp_configured ? "SMTP Ready" : "Simulated"}`;
+    `Orchestrator: ${health.orchestrator} • DB: ${health.db_backend} • LLM: ${health.gemini_configured ? "Gemini" : "Built-in"} • Live APIs: ${liveCount}/4`;
   state.campaigns = listRes.campaigns || [];
   renderSidebar();
 
@@ -79,18 +80,19 @@ async function loadHealthAndList() {
 function renderSidebar() {
   const list = $("campaignList");
   if (!state.campaigns.length) {
-    list.innerHTML = `<div class="muted" style="font-size:12px;">No campaigns yet. Create your first launch campaign.</div>`;
+    list.innerHTML = `<div class="muted" style="font-size:12px;">No campaigns yet. Launch your first campaign.</div>`;
     return;
   }
   list.innerHTML = state.campaigns
     .map((c) => {
       const active = c.id === state.activeId ? "active" : "";
-      const reached = c.totals?.reached_audience || 0;
+      const roas = c.totals?.roas || 0;
+      const metaRight = c.status === "awaiting_approval" ? "needs approval" : `${roas}x ROAS`;
       return `<button class="campaign-item ${active}" data-id="${c.id}">
         <div class="campaign-item-name">${esc(c.name)}</div>
         <div class="campaign-item-meta">
-          <span>${esc(c.product_name)}</span>
-          <span>${c.status === "running" ? `${fmtNum(reached, c.currency)} reached` : "planned"}</span>
+          <span>${esc(c.target_location || c.product_name)}</span>
+          <span>${metaRight}</span>
         </div>
       </button>`;
     })
@@ -128,22 +130,46 @@ function switchTab(tabName) {
   });
 }
 
+function renderStepper(c) {
+  const isApproved = !["awaiting_approval", "revision_requested", "planning"].includes(c.status);
+  const steps = [
+    { label: "1. Planning Agent", state: "done" },
+    { label: "2. Creative Agent", state: "done" },
+    { label: "3. Human Approval", state: isApproved ? "done" : "current" },
+    { label: "4. Execution Agent", state: isApproved ? "done" : "pending" },
+    {
+      label: "5. Analytics & Feedback",
+      state: c.optimization_cycle > 0 ? "done" : isApproved ? "current" : "pending",
+    },
+  ];
+  $("agentStepper").innerHTML = steps
+    .map(
+      (st) => `<div class="step-node ${st.state}"><span class="step-dot"></span><span>${st.label}</span></div>`
+    )
+    .join("");
+}
+
 function renderCampaignDetail() {
   const d = state.activeDetail;
   if (!d) return;
   const c = d.campaign;
   const s = c.strategy || {};
-  const ue = s.unit_economics || {};
-  const totals = d.analytics?.totals || {};
   const cur = c.currency || "INR";
+  const awaiting = c.status === "awaiting_approval" || c.status === "revision_requested";
 
   $("campTitle").textContent = c.name;
-  $("campSubtitle").textContent = `${c.product_name} • Price ${fmtCurrency(c.selling_price, cur)} • Cost ${fmtCurrency(c.unit_cost, cur)} • Target ${fmtNum(c.target_audience_size, cur)} (${fmtLakhs(c.target_audience_size)})`;
-  $("campStatusBadge").textContent = c.status;
+  $("campSubtitle").textContent = `${c.product_name} • ${c.target_location} • Price ${fmtCurrency(c.selling_price, cur)} • Cost ${fmtCurrency(c.unit_cost, cur)} • Target ${fmtNum(c.target_audience_size, cur)} (${fmtLakhs(c.target_audience_size)})`;
+  $("campStatusBadge").textContent = c.status.replaceAll("_", " ");
   $("campStatusBadge").className = `status-badge ${c.status}`;
-  $("campSourceBadge").textContent = s.planner_source || "built-in-strategist";
+  $("campSourceBadge").textContent = `LangGraph • ${s.planner_source || "built-in"}`;
+  $("campCycleBadge").textContent = `Opt Cycle #${c.optimization_cycle || 0}`;
   $("openLandingLink").href = c.landing_url;
 
+  $("approvalBanner").classList.toggle("hidden", !awaiting);
+  $("runPulseBtn").disabled = awaiting;
+  $("runFullBtn").disabled = awaiting;
+
+  renderStepper(c);
   renderOverviewTab(d);
   renderStrategyTab(d);
   renderCreativesTab(d);
@@ -157,43 +183,43 @@ function renderOverviewTab(d) {
   const proj = s.projections || {};
   const t = d.analytics?.totals || {};
   const cur = c.currency || "INR";
-  const isRunning = c.status === "running" || (t.live_clicks > 0);
+  const launched = !["awaiting_approval", "revision_requested"].includes(c.status);
 
   $("overviewKpis").innerHTML = `
     <div class="kpi-card">
-      <div class="kpi-label">Target Audience</div>
+      <div class="kpi-label">Targeted Audience (${esc(c.target_location)})</div>
       <div class="kpi-value">${fmtNum(c.target_audience_size, cur)}</div>
-      <div class="kpi-sub">${fmtLakhs(c.target_audience_size)} potential buyers</div>
+      <div class="kpi-sub">${fmtLakhs(c.target_audience_size)}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">${isRunning ? "Reached So Far" : "Projected Reach"}</div>
-      <div class="kpi-value">${fmtNum(isRunning ? t.reached_audience : proj.projected_reached, cur)}</div>
-      <div class="kpi-sub">${isRunning ? `${t.reach_pct}% of target` : "Across selected channels"}</div>
+      <div class="kpi-label">${launched ? "Actual Reach" : "Expected Reach"}</div>
+      <div class="kpi-value">${fmtNum(launched ? t.reached_audience : proj.projected_reached, cur)}</div>
+      <div class="kpi-sub">${launched ? `${t.reach_pct}% of target` : "After approval"}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">${isRunning ? "Showed Interest" : "Projected Interested"}</div>
-      <div class="kpi-value">${fmtNum(isRunning ? t.interested_audience : proj.projected_interested, cur)}</div>
-      <div class="kpi-sub">${isRunning ? `${t.live_interested} live leads + ${t.clicks} clicks` : "Estimated engaged leads"}</div>
+      <div class="kpi-label">${launched ? "ROAS & CAC" : "Projected ROAS & CAC"}</div>
+      <div class="kpi-value">${launched ? `${t.roas}x` : `${proj.projected_roas}x`}</div>
+      <div class="kpi-sub">CAC: ${fmtCurrency(launched ? t.cac : proj.projected_cac, cur)} (Max: ${fmtCurrency(ue.max_profitable_cac, cur)})</div>
     </div>
     <div class="kpi-card highlight">
-      <div class="kpi-label">${isRunning ? "Net Profit (Actual + Sim)" : "Projected Net Profit"}</div>
-      <div class="kpi-value">${fmtCurrency(isRunning ? t.net_profit : proj.projected_net_profit, cur)}</div>
+      <div class="kpi-label">${launched ? "Net Profit" : "Projected Net Profit"}</div>
+      <div class="kpi-value">${fmtCurrency(launched ? t.net_profit : proj.projected_net_profit, cur)}</div>
       <div class="kpi-sub">Margin/unit: ${fmtCurrency(ue.gross_margin_per_unit, cur)} (${ue.gross_margin_pct}%)</div>
     </div>
   `;
 
   $("overviewSummary").innerHTML = `
     <p><strong>Product:</strong> ${esc(c.product_name)} — ${esc(c.product_description)}</p>
+    <p><strong>Target Location &amp; Profile:</strong> ${esc(c.target_location)} • ${esc(c.target_audience_desc)}</p>
     <p><strong>Core Offer:</strong> ${esc(s.core_offer || "")}</p>
-    <p><strong>Audience:</strong> ${esc(c.target_audience_desc)}</p>
-    <p><strong>Budget vs Profit Goal:</strong> ${fmtCurrency(c.marketing_budget, cur)} budget aiming for ${fmtCurrency(c.profit_goal, cur)} profit (${ue.target_units_for_profit_goal ?? "N/A"} units needed).</p>
-    <p class="muted" style="margin-bottom:0;"><strong>Tip:</strong> Click <em>Run Campaign</em> above to simulate full multi-channel reach &amp; ROI, or open any tracking link in <em>Creatives &amp; Links</em> to trigger real clicks and leads.</p>
+    <p><strong>Goal (${esc(c.goal_type)}):</strong> ${fmtCurrency(c.goal_target, cur)} (${ue.target_units_for_goal ?? "N/A"} units needed on ${fmtCurrency(c.marketing_budget, cur)} budget).</p>
+    <p class="muted" style="margin-bottom:0;"><strong>Workflow:</strong> Planning Agent &amp; Creative Agent have completed. ${launched ? "Campaign is launched; check Analytics &amp; Feedback Loop for ROAS/CAC optimization." : "Review briefs &amp; UTM links, then click Approve &amp; Launch Campaign."}</p>
   `;
 
   const msgs = d.agent_messages || [];
   const log = $("agentChatLog");
   log.innerHTML = msgs
-    .map((m) => `<div class="chat-msg ${m.role}">${esc(m.content).replaceAll("**", "")}</div>`)
+    .map((m) => `<div class="chat-msg ${m.role}">${esc(m.content)}</div>`)
     .join("");
   log.scrollTop = log.scrollHeight;
 }
@@ -208,22 +234,22 @@ function renderStrategyTab(d) {
     <div class="kpi-card">
       <div class="kpi-label">Gross Margin / Unit</div>
       <div class="kpi-value">${fmtCurrency(ue.gross_margin_per_unit, cur)}</div>
-      <div class="kpi-sub">${ue.gross_margin_pct}% gross margin</div>
+      <div class="kpi-sub">${ue.gross_margin_pct}% margin</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Break-even Units</div>
+      <div class="kpi-label">Break-even Units &amp; ROAS</div>
       <div class="kpi-value">${ue.break_even_units ?? "N/A"}</div>
-      <div class="kpi-sub">Units to recover ${fmtCurrency(c.marketing_budget, cur)} spend</div>
+      <div class="kpi-sub">Break-even ROAS: ${ue.break_even_roas ? `${ue.break_even_roas}x` : "N/A"}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Target Units for Profit Goal</div>
-      <div class="kpi-value">${ue.target_units_for_profit_goal ?? "N/A"}</div>
-      <div class="kpi-sub">To earn ${fmtCurrency(c.profit_goal, cur)} net profit</div>
+      <div class="kpi-label">Target Units (${esc(ue.goal_type || "profit")})</div>
+      <div class="kpi-value">${ue.target_units_for_goal ?? "N/A"}</div>
+      <div class="kpi-sub">Goal: ${fmtCurrency(ue.goal_target, cur)}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Break-even ROAS</div>
-      <div class="kpi-value">${ue.break_even_roas ? `${ue.break_even_roas}x` : "N/A"}</div>
-      <div class="kpi-sub">Minimum return on ad spend</div>
+      <div class="kpi-label">Max Profitable / Target CAC</div>
+      <div class="kpi-value">${fmtCurrency(ue.target_cac, cur)}</div>
+      <div class="kpi-sub">Hard ceiling: ${fmtCurrency(ue.max_profitable_cac, cur)}</div>
     </div>
   `;
 
@@ -233,11 +259,11 @@ function renderStrategyTab(d) {
       <thead>
         <tr>
           <th>Channel</th>
-          <th>Budget Share</th>
-          <th>Target Audience</th>
-          <th>Proj. Reached</th>
-          <th>Proj. Interested</th>
-          <th>Proj. Sales</th>
+          <th>Budget Allocation</th>
+          <th>Targeted Audience</th>
+          <th>Expected Reach</th>
+          <th>Expected Leads</th>
+          <th>Expected Conversions</th>
         </tr>
       </thead>
       <tbody>
@@ -262,8 +288,9 @@ function renderStrategyTab(d) {
     .map(([k, v]) => `<li><strong>${esc(k)}:</strong> ${esc(v)}</li>`)
     .join("");
   $("positioningBlock").innerHTML = `
+    <p><strong>Location:</strong> ${esc(c.target_location)}</p>
     <p><strong>Positioning:</strong> ${esc(s.positioning || "")}</p>
-    <p><strong>Audience Segments:</strong></p><ul>${segs}</ul>
+    <p><strong>Target Segments:</strong></p><ul>${segs}</ul>
     <p><strong>Channel Playbook:</strong></p><ul>${rationale}</ul>
   `;
 
@@ -273,7 +300,7 @@ function renderStrategyTab(d) {
   const levers = (s.profit_levers || []).map((l) => `<li>${esc(l)}</li>`).join("");
   $("phasesBlock").innerHTML = `
     <p><strong>Rollout Timeline:</strong></p><ul>${phases}</ul>
-    <p><strong>Profit Optimization Levers:</strong></p><ul>${levers}</ul>
+    <p><strong>Profit &amp; ROAS Levers:</strong></p><ul>${levers}</ul>
   `;
 }
 
@@ -309,6 +336,15 @@ function renderCreativesTab(d) {
 
   $("creativesGrid").innerHTML = filtered
     .map((cr) => {
+      const brief = cr.creative_brief || {};
+      const briefHtml = `
+        <div class="brief-box">
+          <div><strong>Creative Brief • Angle:</strong> ${esc(brief.angle || "")}</div>
+          <div><strong>Tone:</strong> ${esc(brief.tone || "")} • <strong>KPI:</strong> ${esc(brief.kpi_focus || "")}</div>
+          <div><strong>Visual / Format:</strong> ${esc(brief.visual_direction || "")}</div>
+        </div>
+      `;
+
       let bodyPreview = "";
       if (cr.channel === "meta_facebook" || cr.channel === "meta_instagram") {
         bodyPreview = `
@@ -334,7 +370,7 @@ function renderCreativesTab(d) {
           <div style="font-size:13px;"><strong>Subject:</strong> ${esc(cr.metadata?.subject || cr.headline)}</div>
           <div class="email-preview">${cr.metadata?.email_html_rendered || esc(cr.body_text)}</div>
           <div class="email-send-row">
-            <input type="email" placeholder="Send test email via free SMTP..." data-email-input="${cr.id}" />
+            <input type="email" placeholder="Send real test email (SMTP / SendGrid)..." data-email-input="${cr.id}" />
             <button class="btn btn-secondary" data-send-email="${cr.id}">Send Email</button>
           </div>
         `;
@@ -342,21 +378,27 @@ function renderCreativesTab(d) {
         bodyPreview = `
           <div class="sms-phone">
             <div class="sms-bubble">${esc(cr.body_text)}</div>
-            <div class="muted" style="font-size:11px;margin-top:8px;">Rendered length: ${cr.body_text.length} chars (includes live tracking URL)</div>
+            <div class="muted" style="font-size:11px;margin-top:8px;">Rendered length: ${cr.body_text.length} chars (includes UTM tracking URL)</div>
           </div>
         `;
       }
+
+      const utmChips = Object.entries(cr.utm_params || {})
+        .map(([k, v]) => `<span class="utm-chip">${esc(k)}=${esc(v)}</span>`)
+        .join("");
 
       return `<div class="creative-card">
         <div class="creative-top">
           <span class="channel-tag">${esc(cr.channel_label)}</span>
           <span class="muted" style="font-size:12px;">${esc(cr.variant_name)}</span>
         </div>
+        ${briefHtml}
         ${bodyPreview}
         <div class="tracking-box">
+          <div class="utm-chips">${utmChips}</div>
           <div class="tracking-url">${esc(cr.tracking_url)}</div>
           <div class="tracking-actions">
-            <button class="btn btn-ghost copy-link-btn" data-url="${esc(cr.tracking_url)}">Copy Link</button>
+            <button class="btn btn-ghost copy-link-btn" data-url="${esc(cr.tracking_url)}">Copy UTM Link</button>
             <a class="btn btn-secondary" href="${esc(cr.tracking_url)}" target="_blank">↗ Test Tracking Link</a>
             ${cr.has_svg ? `<a class="btn btn-ghost" href="/api/creatives/${cr.id}/svg" target="_blank">Download Poster</a>` : ""}
           </div>
@@ -368,7 +410,7 @@ function renderCreativesTab(d) {
   $("creativesGrid").querySelectorAll(".copy-link-btn").forEach((btn) => {
     btn.addEventListener("click", async () => {
       await navigator.clipboard.writeText(btn.dataset.url);
-      showToast("Tracking link copied to clipboard!");
+      showToast("UTM tracking link copied to clipboard!");
     });
   });
 
@@ -402,37 +444,72 @@ function renderAnalyticsTab(d) {
   const cur = c.currency || "INR";
   const t = d.analytics?.totals || {};
   const chs = d.analytics?.channels || [];
+  const recs = d.recommendations || [];
 
   $("analyticsKpis").innerHTML = `
     <div class="kpi-card">
-      <div class="kpi-label">Total Audience Targeted</div>
-      <div class="kpi-value">${fmtNum(t.targeted_audience, cur)}</div>
-      <div class="kpi-sub">${fmtLakhs(t.targeted_audience)}</div>
+      <div class="kpi-label">Targeted vs. Actual Reach</div>
+      <div class="kpi-value">${fmtNum(t.reached_audience, cur)} / ${fmtNum(t.targeted_audience, cur)}</div>
+      <div class="kpi-sub">${t.reach_pct || 0}% reach (${fmtLakhs(t.targeted_audience)} target) • ${fmtNum(t.impressions, cur)} impr.</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Total Audience Reached</div>
-      <div class="kpi-value">${fmtNum(t.reached_audience, cur)}</div>
-      <div class="kpi-sub">${t.reach_pct || 0}% reach • ${fmtNum(t.impressions, cur)} impressions</div>
+      <div class="kpi-label">Clicks &amp; Engagement</div>
+      <div class="kpi-value">${fmtNum(t.clicks, cur)} • ${fmtNum(t.engagements, cur)}</div>
+      <div class="kpi-sub">CTR: ${t.ctr_pct || 0}% • Eng. Rate: ${t.engagement_rate_pct || 0}%</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-label">Audience Showed Interest</div>
-      <div class="kpi-value">${fmtNum(t.interested_audience, cur)}</div>
-      <div class="kpi-sub">${t.interest_rate_pct || 0}% of reached • ${t.live_interested || 0} live leads / ${t.live_clicks || 0} live clicks</div>
+      <div class="kpi-label">Leads &amp; Interested Customers</div>
+      <div class="kpi-value">${fmtNum(t.leads_interested, cur)}</div>
+      <div class="kpi-sub">${t.lead_rate_pct || 0}% of reached • ${t.live_interested || 0} live leads / ${t.live_clicks || 0} live clicks</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Purchases &amp; Conversions</div>
+      <div class="kpi-value">${fmtNum(t.conversions, cur)}</div>
+      <div class="kpi-sub">Conv Rate: ${t.conversion_rate_pct || 0}% • ${t.live_purchases || 0} live orders</div>
     </div>
     <div class="kpi-card highlight">
-      <div class="kpi-label">Net Profit &amp; ROI</div>
+      <div class="kpi-label">Revenue, Spend &amp; Profit</div>
       <div class="kpi-value">${fmtCurrency(t.net_profit, cur)}</div>
-      <div class="kpi-sub">Revenue ${fmtCurrency(t.gross_revenue, cur)} • ROI ${t.roi_pct || 0}%</div>
+      <div class="kpi-sub">Rev ${fmtCurrency(t.gross_revenue, cur)} • Spend ${fmtCurrency(t.ad_spend, cur)} • Goal ${t.goal_attainment_pct || 0}%</div>
+    </div>
+    <div class="kpi-card highlight">
+      <div class="kpi-label">ROAS &amp; CAC</div>
+      <div class="kpi-value">${t.roas || 0}x • ${fmtCurrency(t.cac, cur)}</div>
+      <div class="kpi-sub">Break-even ROAS: ${t.break_even_roas || "N/A"}x • Max CAC: ${fmtCurrency(t.max_profitable_cac, cur)}</div>
     </div>
   `;
+
+  $("optCycleLabel").textContent = `Optimization Cycle #${c.optimization_cycle || 0}`;
+  const pendingCount = recs.filter((r) => r.status === "pending").length;
+  $("applyOptBtn").disabled = pendingCount === 0;
+
+  $("recommendationsList").innerHTML = recs.length
+    ? recs
+        .map(
+          (r) => `<div class="rec-row sev-${esc(r.severity)}">
+            <div>
+              <div style="display:flex;gap:8px;align-items:center;margin-bottom:4px;">
+                <span class="sev-pill ${esc(r.severity)}">${esc(r.severity)}</span>
+                <strong>${esc(r.channel_label)}</strong>
+                <span class="muted" style="font-size:12px;">(${esc(r.issue_type)})</span>
+              </div>
+              <div style="font-size:13px;">${esc(r.diagnosis)}</div>
+              <div class="muted" style="font-size:12.5px;color:#cbd5e1;margin-top:3px;"><strong>Action:</strong> ${esc(r.recommended_action)}</div>
+            </div>
+            <div class="rec-status">${esc(r.status)}</div>
+          </div>`
+        )
+        .join("")
+    : `<div class="muted">Approve &amp; launch the campaign or click <em>Run Analytics Audit</em> to generate optimization recommendations.</div>`;
 
   const maxTarget = Math.max(1, t.targeted_audience || 1);
   const stages = [
     { label: "Targeted Audience", val: t.targeted_audience || 0 },
-    { label: "Reached Audience", val: t.reached_audience || 0 },
-    { label: "Link Clicks", val: t.clicks || 0 },
-    { label: "Showed Interest (Leads)", val: t.interested_audience || 0 },
-    { label: "Conversions (Sales)", val: t.conversions || 0 },
+    { label: "Actual Reach", val: t.reached_audience || 0 },
+    { label: "Total Engagements", val: t.engagements || 0 },
+    { label: "Clicks", val: t.clicks || 0 },
+    { label: "Leads / Interested", val: t.leads_interested || 0 },
+    { label: "Purchases / Conversions", val: t.conversions || 0 },
   ];
   $("funnelViz").innerHTML = stages
     .map((st) => {
@@ -454,25 +531,28 @@ function renderAnalyticsTab(d) {
           (ev) => `<div class="event-row">
             <div>
               <strong>${esc(ev.event_type.toUpperCase())}</strong> • ${esc(ev.channel)}
-              ${ev.lead_name ? `<div class="muted">${esc(ev.lead_name)} (${esc(ev.lead_contact)})</div>` : `<div class="muted">Code: ${esc(ev.tracking_code)}</div>`}
+              ${ev.lead_name ? `<div class="muted">${esc(ev.lead_name)} (${esc(ev.lead_contact)})</div>` : `<div class="muted">UTM: ${esc(ev.utm_params?.utm_source || "")} / ${esc(ev.tracking_code)}</div>`}
             </div>
             <div class="muted">${new Date(ev.created_at).toLocaleTimeString()}</div>
           </div>`
         )
         .join("")
-    : `<div class="muted">No live clicks or leads yet. Open any creative's tracking link and submit interest to see real-time tracking here.</div>`;
+    : `<div class="muted">No live clicks, leads, or purchases yet. Open any creative's UTM link to test real attribution.</div>`;
 
   $("channelOutputTable").innerHTML = `
     <table>
       <thead>
         <tr>
           <th>Channel</th>
-          <th>Targeted</th>
-          <th>Reached</th>
-          <th>Clicks (Live)</th>
-          <th>Showed Interest (Live)</th>
-          <th>Conversions</th>
+          <th>Mode / Provider ID</th>
+          <th>Reach</th>
+          <th>Clicks (CTR)</th>
+          <th>Leads</th>
+          <th>Sales</th>
           <th>Spend</th>
+          <th>Revenue</th>
+          <th>ROAS</th>
+          <th>CAC</th>
         </tr>
       </thead>
       <tbody>
@@ -480,12 +560,15 @@ function renderAnalyticsTab(d) {
           .map(
             (ch) => `<tr>
               <td><strong>${esc(ch.label)}</strong></td>
-              <td>${fmtNum(ch.targeted_audience, cur)}</td>
+              <td><span class="muted">${esc(ch.execution_mode)}</span><br/><span style="font-size:11px;color:#60a5fa;">${esc(ch.external_campaign_id || "-")}</span></td>
               <td>${fmtNum(ch.reached_audience, cur)}</td>
-              <td>${fmtNum(ch.clicks, cur)} <span class="muted">(${ch.live_clicks})</span></td>
-              <td>${fmtNum(ch.interested, cur)} <span class="muted">(${ch.live_interested})</span></td>
+              <td>${fmtNum(ch.clicks, cur)} (${ch.ctr_pct}%)</td>
+              <td>${fmtNum(ch.leads_interested, cur)}</td>
               <td>${fmtNum(ch.conversions, cur)}</td>
               <td>${fmtCurrency(ch.spend, cur)}</td>
+              <td>${fmtCurrency(ch.revenue, cur)}</td>
+              <td><strong>${ch.roas}x</strong></td>
+              <td>${fmtCurrency(ch.cac, cur)}</td>
             </tr>`
           )
           .join("")}
@@ -507,12 +590,14 @@ $("fillSampleBtn").addEventListener("click", () => {
   $("campName").value = "HydroPulse Smart Bottle Launch";
   $("productName").value = "HydroPulse Insulated Smart Bottle";
   $("currency").value = "INR";
+  $("targetLocation").value = "Bengaluru, Mumbai & Delhi NCR";
   $("productDesc").value =
     "Self-cleaning stainless steel water bottle with hydration reminder glow ring and 24-hour temperature lock.";
   $("sellingPrice").value = "1999";
   $("unitCost").value = "650";
   $("marketingBudget").value = "150000";
-  $("profitGoal").value = "400000";
+  $("goalType").value = "profit";
+  $("goalTarget").value = "400000";
   $("audienceSize").value = "500000";
   $("audienceDesc").value = "Urban fitness enthusiasts, office professionals & college students aged 21-38";
   $("marketingNotes").value =
@@ -531,7 +616,7 @@ $("createCampaignForm").addEventListener("submit", async (e) => {
   }
   const btn = $("createSubmitBtn");
   btn.disabled = true;
-  btn.textContent = "Planning Campaign & Generating Creatives...";
+  btn.textContent = "Running LangGraph Planning & Creative Agents...";
   try {
     const detail = await api("/api/campaigns", {
       method: "POST",
@@ -540,12 +625,14 @@ $("createCampaignForm").addEventListener("submit", async (e) => {
         product_name: $("productName").value.trim(),
         product_description: $("productDesc").value.trim(),
         target_audience_desc: $("audienceDesc").value.trim(),
+        target_location: $("targetLocation").value.trim(),
         target_audience_size: Number($("audienceSize").value),
         currency: $("currency").value,
         selling_price: Number($("sellingPrice").value),
         unit_cost: Number($("unitCost").value),
         marketing_budget: Number($("marketingBudget").value),
-        profit_goal: Number($("profitGoal").value),
+        goal_type: $("goalType").value,
+        goal_target: Number($("goalTarget").value),
         marketing_notes: $("marketingNotes").value.trim(),
         channels,
       }),
@@ -559,17 +646,48 @@ $("createCampaignForm").addEventListener("submit", async (e) => {
     $("campaignView").classList.remove("hidden");
     renderCampaignDetail();
     switchTab("creatives");
-    showToast("Campaign planned & creatives generated!");
+    showToast("Plan & creatives ready! Review and approve to launch.");
   } catch (err) {
     showToast(err.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Plan Campaign & Generate Creatives";
+    btn.textContent = "Run Planning & Creative Agents";
   }
 });
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+$("approveLaunchBtn").addEventListener("click", async () => {
+  if (!state.activeId) return;
+  const btn = $("approveLaunchBtn");
+  btn.disabled = true;
+  btn.textContent = "Launching via Execution Agent...";
+  try {
+    const detail = await api(`/api/campaigns/${state.activeId}/approve`, {
+      method: "POST",
+      body: JSON.stringify({ approved: true, feedback_notes: "Approved by operator" }),
+    });
+    state.activeDetail = detail;
+    const listRes = await api("/api/campaigns");
+    state.campaigns = listRes.campaigns || [];
+    renderSidebar();
+    renderCampaignDetail();
+    switchTab("analytics");
+    showToast("Approved! Campaign launched & Analytics Agent audit completed.");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✓ Approve & Launch Campaign";
+  }
+});
+
+$("requestChangesBtn").addEventListener("click", () => {
+  switchTab("overview");
+  $("refineInput").focus();
+  showToast("Enter your revision instructions in the Agent refinement box.");
 });
 
 $("refineForm").addEventListener("submit", async (e) => {
@@ -585,7 +703,7 @@ $("refineForm").addEventListener("submit", async (e) => {
     });
     state.activeDetail = detail;
     renderCampaignDetail();
-    showToast("Agent updated strategy & creatives!");
+    showToast("Agents re-planned strategy & regenerated creatives for review.");
   } catch (err) {
     showToast(err.message);
   }
@@ -604,7 +722,7 @@ async function executeRun(mode) {
     renderSidebar();
     renderCampaignDetail();
     switchTab("analytics");
-    showToast("Campaign executed! Check reach, interest & profit output.");
+    showToast("Metrics updated & Analytics Agent audit refreshed.");
   } catch (err) {
     showToast(err.message);
   }
@@ -613,11 +731,41 @@ async function executeRun(mode) {
 $("runFullBtn").addEventListener("click", () => executeRun("simulate_full"));
 $("runPulseBtn").addEventListener("click", () => executeRun("simulate_pulse"));
 
+$("runAuditBtn").addEventListener("click", async () => {
+  if (!state.activeId) return;
+  state.activeDetail = await api(`/api/campaigns/${state.activeId}/optimize/audit`, {
+    method: "POST",
+  });
+  renderCampaignDetail();
+  showToast("Analytics Feedback Agent completed channel & creative audit.");
+});
+
+$("applyOptBtn").addEventListener("click", async () => {
+  if (!state.activeId) return;
+  const btn = $("applyOptBtn");
+  btn.disabled = true;
+  try {
+    const detail = await api(`/api/campaigns/${state.activeId}/optimize/apply`, {
+      method: "POST",
+    });
+    state.activeDetail = detail;
+    const listRes = await api("/api/campaigns");
+    state.campaigns = listRes.campaigns || [];
+    renderSidebar();
+    renderCampaignDetail();
+    showToast("Applied optimization recommendations & re-ran campaign cycle!");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+  }
+});
+
 $("refreshAnalyticsBtn").addEventListener("click", async () => {
   if (!state.activeId) return;
   await openCampaign(state.activeId);
   switchTab("analytics");
-  showToast("Refreshed live tracking metrics.");
+  showToast("Refreshed live UTM tracking & analytics.");
 });
 
 $("resetMetricsBtn").addEventListener("click", async () => {
@@ -626,7 +774,7 @@ $("resetMetricsBtn").addEventListener("click", async () => {
     method: "POST",
   });
   renderCampaignDetail();
-  showToast("Simulated metrics reset.");
+  showToast("Metrics reset.");
 });
 
 $("deleteCampBtn").addEventListener("click", async () => {
@@ -641,10 +789,13 @@ $("deleteCampBtn").addEventListener("click", async () => {
 // Settings modal
 $("openSettingsBtn").addEventListener("click", async () => {
   const s = await api("/api/settings");
+  $("settingsDbInfo").textContent = `Active Database Backend: ${s.db_backend.toUpperCase()} (Set DATABASE_URL=postgresql+psycopg://... in .env for PostgreSQL).`;
+  $("setMetaAccount").value = s.meta_ad_account_id || "";
+  $("setGoogleCust").value = s.google_ads_customer_id || "";
   $("setSmtpHost").value = s.smtp_host || "";
   $("setSmtpPort").value = s.smtp_port || 587;
   $("setSmtpUser").value = s.smtp_username || "";
-  $("setSmtpFrom").value = s.smtp_from_email || "";
+  $("setTwilioFrom").value = s.twilio_from_number || "";
   $("settingsModal").classList.remove("hidden");
 });
 
@@ -655,26 +806,30 @@ $("closeSettingsBtn").addEventListener("click", () => {
 $("settingsForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   const payload = {
+    meta_ad_account_id: $("setMetaAccount").value.trim(),
+    google_ads_customer_id: $("setGoogleCust").value.trim(),
     smtp_host: $("setSmtpHost").value.trim(),
     smtp_port: Number($("setSmtpPort").value || 587),
     smtp_username: $("setSmtpUser").value.trim(),
-    smtp_from_email: $("setSmtpFrom").value.trim(),
+    twilio_from_number: $("setTwilioFrom").value.trim(),
   };
-  if ($("setGeminiKey").value.trim()) {
-    payload.gemini_api_key = $("setGeminiKey").value.trim();
-  }
-  if ($("setSmtpPass").value.trim()) {
-    payload.smtp_password = $("setSmtpPass").value.trim();
-  }
-  await api("/api/settings", {
-    method: "POST",
-    body: JSON.stringify(payload),
-  });
+  if ($("setGeminiKey").value.trim()) payload.gemini_api_key = $("setGeminiKey").value.trim();
+  if ($("setMetaToken").value.trim()) payload.meta_access_token = $("setMetaToken").value.trim();
+  if ($("setGoogleDev").value.trim()) payload.google_ads_developer_token = $("setGoogleDev").value.trim();
+  if ($("setGoogleToken").value.trim()) payload.google_ads_access_token = $("setGoogleToken").value.trim();
+  if ($("setSmtpPass").value.trim()) payload.smtp_password = $("setSmtpPass").value.trim();
+  if ($("setSendgridKey").value.trim()) payload.sendgrid_api_key = $("setSendgridKey").value.trim();
+
+  await api("/api/settings", { method: "POST", body: JSON.stringify(payload) });
   $("setGeminiKey").value = "";
+  $("setMetaToken").value = "";
+  $("setGoogleDev").value = "";
+  $("setGoogleToken").value = "";
   $("setSmtpPass").value = "";
+  $("setSendgridKey").value = "";
   $("settingsModal").classList.add("hidden");
   await loadHealthAndList();
-  showToast("Settings saved!");
+  showToast("Platform & API settings saved!");
 });
 
 loadHealthAndList();

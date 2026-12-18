@@ -12,6 +12,7 @@ CHANNEL_BENCHMARKS: dict[str, dict[str, float]] = {
         "reach_rate": 0.74,
         "freq": 2.4,
         "ctr": 0.022,
+        "engagement_multiplier": 1.85,
         "interest_rate_from_click": 0.36,
         "conv_rate_from_interest": 0.14,
     },
@@ -21,6 +22,7 @@ CHANNEL_BENCHMARKS: dict[str, dict[str, float]] = {
         "reach_rate": 0.78,
         "freq": 2.6,
         "ctr": 0.027,
+        "engagement_multiplier": 2.35,
         "interest_rate_from_click": 0.39,
         "conv_rate_from_interest": 0.15,
     },
@@ -30,6 +32,7 @@ CHANNEL_BENCHMARKS: dict[str, dict[str, float]] = {
         "reach_rate": 0.65,
         "freq": 1.6,
         "ctr": 0.048,
+        "engagement_multiplier": 1.25,
         "interest_rate_from_click": 0.45,
         "conv_rate_from_interest": 0.21,
     },
@@ -39,6 +42,7 @@ CHANNEL_BENCHMARKS: dict[str, dict[str, float]] = {
         "reach_rate": 0.86,
         "freq": 1.8,
         "ctr": 0.036,
+        "engagement_multiplier": 3.1,
         "interest_rate_from_click": 0.42,
         "conv_rate_from_interest": 0.17,
     },
@@ -48,6 +52,7 @@ CHANNEL_BENCHMARKS: dict[str, dict[str, float]] = {
         "reach_rate": 0.94,
         "freq": 1.2,
         "ctr": 0.062,
+        "engagement_multiplier": 1.35,
         "interest_rate_from_click": 0.38,
         "conv_rate_from_interest": 0.16,
     },
@@ -82,12 +87,17 @@ def compute_unit_economics(req: CampaignCreateRequest) -> dict[str, Any]:
     break_even_units = (
         int((req.marketing_budget / gross_margin) + 0.9999) if profitable_unit else None
     )
-    target_units = (
-        int(((req.marketing_budget + req.profit_goal) / gross_margin) + 0.9999)
-        if profitable_unit
-        else None
-    )
+    if req.goal_type == "revenue":
+        target_units = int((req.goal_target / req.selling_price) + 0.9999) if req.selling_price > 0 else None
+    else:
+        target_units = (
+            int(((req.marketing_budget + req.goal_target) / gross_margin) + 0.9999)
+            if profitable_unit
+            else None
+        )
     break_even_roas = (req.selling_price / gross_margin) if profitable_unit else None
+    max_profitable_cac = round(gross_margin, 2) if profitable_unit else 0.0
+    target_cac = round(gross_margin * 0.55, 2) if profitable_unit else 0.0
 
     return {
         "currency": req.currency,
@@ -96,17 +106,27 @@ def compute_unit_economics(req: CampaignCreateRequest) -> dict[str, Any]:
         "gross_margin_per_unit": round(gross_margin, 2),
         "gross_margin_pct": round(margin_pct, 1),
         "marketing_budget": round(req.marketing_budget, 2),
-        "profit_goal": round(req.profit_goal, 2),
+        "goal_type": req.goal_type,
+        "goal_target": round(req.goal_target, 2),
         "break_even_units": break_even_units,
-        "target_units_for_profit_goal": target_units,
+        "target_units_for_goal": target_units,
         "break_even_roas": round(break_even_roas, 2) if break_even_roas else None,
+        "max_profitable_cac": max_profitable_cac,
+        "target_cac": target_cac,
         "is_unit_viable": profitable_unit,
     }
 
 
-def allocate_channels(req: CampaignCreateRequest) -> list[dict[str, Any]]:
+def allocate_channels(
+    req: CampaignCreateRequest,
+    custom_budget_weights: dict[str, float] | None = None,
+) -> list[dict[str, Any]]:
     channels = list(dict.fromkeys(req.channels)) or ["meta_facebook"]
-    total_bw = sum(CHANNEL_BENCHMARKS[c]["budget_weight"] for c in channels)
+    weights = {
+        c: (custom_budget_weights.get(c, CHANNEL_BENCHMARKS[c]["budget_weight"]) if custom_budget_weights else CHANNEL_BENCHMARKS[c]["budget_weight"])
+        for c in channels
+    }
+    total_bw = sum(max(0.01, w) for w in weights.values())
     total_aw = sum(CHANNEL_BENCHMARKS[c]["audience_weight"] for c in channels)
 
     allocations: list[dict[str, Any]] = []
@@ -121,15 +141,16 @@ def allocate_channels(req: CampaignCreateRequest) -> list[dict[str, Any]]:
             bud_share = round(remaining_budget, 2)
         else:
             aud_share = int(round(req.target_audience_size * (bench["audience_weight"] / total_aw)))
-            bud_share = round(req.marketing_budget * (bench["budget_weight"] / total_bw), 2)
+            bud_share = round(req.marketing_budget * (max(0.01, weights[ch]) / total_bw), 2)
             remaining_aud -= aud_share
             remaining_budget -= bud_share
 
         reached = int(round(aud_share * bench["reach_rate"]))
         impressions = int(round(reached * bench["freq"]))
         projected_clicks = int(round(impressions * bench["ctr"]))
-        projected_interested = int(round(projected_clicks * bench["interest_rate_from_click"]))
-        projected_conversions = int(round(projected_interested * bench["conv_rate_from_interest"]))
+        projected_engagements = int(round(projected_clicks * bench["engagement_multiplier"]))
+        projected_leads = int(round(projected_clicks * bench["interest_rate_from_click"]))
+        projected_conversions = int(round(projected_leads * bench["conv_rate_from_interest"]))
 
         allocations.append(
             {
@@ -141,64 +162,68 @@ def allocate_channels(req: CampaignCreateRequest) -> list[dict[str, Any]]:
                 "projected_reached": max(0, reached),
                 "projected_impressions": max(0, impressions),
                 "projected_clicks": max(0, projected_clicks),
-                "projected_interested": max(0, projected_interested),
+                "projected_engagements": max(0, projected_engagements),
+                "projected_interested": max(0, projected_leads),
                 "projected_conversions": max(0, projected_conversions),
             }
         )
     return allocations
 
 
-def build_campaign_strategy(req: CampaignCreateRequest) -> dict[str, Any]:
+def build_campaign_strategy(
+    req: CampaignCreateRequest,
+    custom_budget_weights: dict[str, float] | None = None,
+) -> dict[str, Any]:
     unit_economics = compute_unit_economics(req)
-    channel_plan = allocate_channels(req)
+    channel_plan = allocate_channels(req, custom_budget_weights=custom_budget_weights)
 
     total_reached = sum(c["projected_reached"] for c in channel_plan)
     total_impressions = sum(c["projected_impressions"] for c in channel_plan)
     total_clicks = sum(c["projected_clicks"] for c in channel_plan)
+    total_engagements = sum(c["projected_engagements"] for c in channel_plan)
     total_interested = sum(c["projected_interested"] for c in channel_plan)
     total_conversions = sum(c["projected_conversions"] for c in channel_plan)
 
     projected_revenue = round(total_conversions * req.selling_price, 2)
     projected_cogs = round(total_conversions * req.unit_cost, 2)
     projected_net_profit = round(projected_revenue - projected_cogs - req.marketing_budget, 2)
-    projected_roi_pct = (
-        round((projected_net_profit / req.marketing_budget) * 100, 1)
-        if req.marketing_budget > 0
-        else 0.0
-    )
+    projected_roas = round(projected_revenue / req.marketing_budget, 2) if req.marketing_budget > 0 else 0.0
+    projected_cac = round(req.marketing_budget / total_conversions, 2) if total_conversions > 0 else 0.0
 
+    goal_label = "Revenue Target" if req.goal_type == "revenue" else "Net Profit Target"
     llm_prompt = f"""
-Create a sharp, actionable multi-channel launch marketing strategy JSON for:
+Create a production performance marketing strategy JSON for:
 - Product: {req.product_name}
 - Description: {req.product_description}
 - Target Audience: {req.target_audience_desc} ({req.target_audience_size:,} people)
+- Target Location: {req.target_location}
 - Selling Price: {format_currency(req.selling_price, req.currency)}
 - Unit Cost: {format_currency(req.unit_cost, req.currency)}
 - Gross Margin/Unit: {format_currency(unit_economics['gross_margin_per_unit'], req.currency)} ({unit_economics['gross_margin_pct']}%)
 - Marketing Budget: {format_currency(req.marketing_budget, req.currency)}
-- Profit Goal: {format_currency(req.profit_goal, req.currency)}
+- {goal_label}: {format_currency(req.goal_target, req.currency)}
 - Channels: {', '.join(CHANNEL_LABELS[c] for c in req.channels)}
-- Additional Owner Notes: {req.marketing_notes or 'Maximize profitable customer acquisition.'}
+- Notes: {req.marketing_notes or 'Maximize ROAS and keep CAC below gross margin.'}
 
 Return JSON with keys:
 - "positioning": string (1-2 sentences)
 - "core_offer": string (short compelling launch hook)
-- "audience_segments": list of 3 short strings
-- "launch_phases": list of 3 objects with "phase", "window", "focus"
+- "audience_segments": list of 3 geo-aware segment strings for {req.target_location}
+- "launch_phases": list of 3 objects {{ "phase", "window", "focus" }}
 - "channel_rationale": object mapping channel keys ({', '.join(req.channels)}) to 1-sentence tactical playbooks
-- "profit_levers": list of 3 short optimization tips
+- "profit_levers": list of 3 concrete optimization levers
 """
     ai_plan = generate_json_with_gemini(
         llm_prompt,
-        "You are a senior growth & performance marketing strategist focused on profitable ROI.",
+        "You are a principal growth & performance marketing architect focused on ROAS, CAC, and profitable unit economics.",
     )
 
     default_rationale = {
-        "meta_facebook": "Use problem-solution storytelling and social proof cards to capture broad feed interest at efficient CPM.",
-        "meta_instagram": "Drive impulse discovery via high-contrast visual cards and short-form hook copy with strong launch urgency.",
-        "google_ads": "Capture high-intent searchers actively looking for this category using exact & phrase match keywords.",
-        "email": "Convert warm prospects with benefit-led storytelling, unit value breakdown, and one-click tracked launch links.",
-        "sms": "Deliver concise, high-open-rate launch alerts and limited-window offer reminders with tracked short links.",
+        "meta_facebook": f"Run conversion-focused feed cards in {req.target_location} targeting problem-aware buyers with clear value proof.",
+        "meta_instagram": f"Capture high-engagement discovery in {req.target_location} using bold visual posters and Reels/Stories urgency hooks.",
+        "google_ads": f"Capture active high-intent search demand in {req.target_location} with exact/phrase match product keywords.",
+        "email": "Nurture opted-in prospects with unit value storytelling, launch pricing, and UTM-tracked one-click CTAs.",
+        "sms": "Trigger high-open-rate launch alerts and time-sensitive offer reminders with concise UTM-tracked short links.",
     }
 
     if ai_plan:
@@ -212,45 +237,46 @@ Return JSON with keys:
     else:
         price_str = format_currency(req.selling_price, req.currency)
         positioning = (
-            f"Position {req.product_name} as a high-value everyday upgrade for {req.target_audience_desc}, "
-            f"priced at {price_str} with clear ROI and fast purchase convenience."
+            f"Position {req.product_name} as the high-ROI everyday solution for {req.target_audience_desc} "
+            f"in {req.target_location}, launched at {price_str}."
         )
-        core_offer = f"Launch Exclusive: Get {req.product_name} at {price_str} + Priority Launch Perks"
+        core_offer = f"Launch Exclusive in {req.target_location}: {req.product_name} at {price_str}"
         audience_segments = [
-            f"High-intent problem-aware buyers ({req.target_audience_desc})",
-            "Value-conscious repeat online shoppers comparing alternatives",
-            "Warm subscribers & lookalike audiences engaged via social + email",
+            f"High-intent buyers in {req.target_location} matching: {req.target_audience_desc}",
+            "Active search & comparison shoppers looking for better value and quality",
+            "Warm social engagers & email/SMS subscribers retargeted for conversion",
         ]
         launch_phases = [
             {
-                "phase": "Phase 1: Awareness & Hook Testing",
+                "phase": "Phase 1: Geo-Targeted Launch & Creative Testing",
                 "window": "Days 1-4",
-                "focus": "Launch Meta Facebook/Instagram visual variants + Google Search intent capture across initial audience slices.",
+                "focus": f"Deploy Meta FB/IG and Google Search ads in {req.target_location} to establish baseline CTR and CPC.",
             },
             {
-                "phase": "Phase 2: Interest Capture & Retargeting",
+                "phase": "Phase 2: Lead Capture & Multi-Touch Nurture",
                 "window": "Days 5-10",
-                "focus": "Follow up with Email & SMS sequences for link-clickers and landing page leads; shift budget toward top-CTR creatives.",
+                "focus": "Trigger Email & SMS follow-ups for link clickers and interested leads while pruning low-CTR variants.",
             },
             {
-                "phase": "Phase 3: Profit Scaling & Urgency",
+                "phase": "Phase 3: Feedback Optimization & ROAS Scaling",
                 "window": "Days 11-14",
-                "focus": "Double down on highest-margin channel winners and close undecided interested leads with limited-time launch offer.",
+                "focus": "Shift budget from high-CAC channels to top-ROAS winners to hit target profit/revenue.",
             },
         ]
         channel_rationale = {
-            ch: default_rationale.get(ch, "Drive targeted traffic with tracked offer links.")
+            ch: default_rationale.get(ch, "Drive targeted conversions via UTM-tracked links.")
             for ch in req.channels
         }
         profit_levers = [
-            f"Maintain CAC below {format_currency(max(1.0, unit_economics['gross_margin_per_unit'] * 0.55), req.currency)} to protect net profit margin.",
-            "Route all ad, email, and SMS clicks through tracked landing pages to retarget interested non-buyers.",
-            "Pause creatives below 1.5% CTR after 48 hours and reallocate spend to the winning hook.",
+            f"Keep blended CAC below {format_currency(unit_economics['target_cac'], req.currency)} (55% of unit margin) and ROAS above {unit_economics['break_even_roas'] or 1.5}x.",
+            "Reallocate 15-25% of budget from any channel below benchmark CTR/ROAS into top-converting channels.",
+            "Use UTM-attributed landing pages to separate clickers from high-intent leads and retarget non-converters.",
         ]
         planner_source = "built-in-strategist"
 
     return {
         "planner_source": planner_source,
+        "target_location": req.target_location,
         "positioning": positioning,
         "core_offer": core_offer,
         "audience_segments": audience_segments,
@@ -264,11 +290,13 @@ Return JSON with keys:
             "projected_reached": total_reached,
             "projected_impressions": total_impressions,
             "projected_clicks": total_clicks,
+            "projected_engagements": total_engagements,
             "projected_interested": total_interested,
             "projected_conversions": total_conversions,
             "projected_revenue": projected_revenue,
             "projected_cogs": projected_cogs,
             "projected_net_profit": projected_net_profit,
-            "projected_roi_pct": projected_roi_pct,
+            "projected_roas": projected_roas,
+            "projected_cac": projected_cac,
         },
     }
