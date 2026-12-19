@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import sqlite3
+from io import BytesIO
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
@@ -12,6 +13,7 @@ import pytest
 from cryptography.fernet import Fernet
 from httpx import Response
 from fastapi.testclient import TestClient
+from PIL import Image
 
 import app.agent.analytics as analytics_mod
 import app.agent.creatives as creatives_mod
@@ -480,6 +482,12 @@ def test_operator_auth_protects_admin_routes_but_not_health(
     assert unauthorized.status_code == 401
     assert unauthorized.headers["www-authenticate"].startswith("Basic")
     assert client.get("/api/health").status_code == 200
+    protected_upload = client.put(
+        "/api/campaigns/example/meta-image",
+        content=b"",
+        headers={"Content-Type": "image/png"},
+    )
+    assert protected_upload.status_code == 401
 
     authorization = "Basic " + base64.b64encode(
         b"operator:test-password"
@@ -489,6 +497,98 @@ def test_operator_auth_protects_admin_routes_but_not_health(
         headers={"Authorization": authorization},
     )
     assert authorized.status_code == 200
+
+
+def test_meta_image_upload_is_saved_and_served_publicly_over_https(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://marketing.example")
+    created = client.post(
+        "/api/campaigns",
+        json={
+            "name": "Image upload test",
+            "product_name": "Smart Bottle",
+            "product_description": "Insulated bottle with a temperature display.",
+            "target_audience_desc": "Students and professionals.",
+            "target_location": "India",
+            "target_audience_size": 1000,
+            "selling_price": 1499,
+            "unit_cost": 550,
+            "marketing_budget": 10000,
+            "goal_target": 0,
+            "channels": ["meta_facebook"],
+        },
+    )
+    assert created.status_code == 200
+    campaign_id = created.json()["campaign"]["id"]
+
+    image_buffer = BytesIO()
+    Image.new("RGB", (32, 32), color="blue").save(image_buffer, format="PNG")
+    image_bytes = image_buffer.getvalue()
+
+    invalid_type = client.put(
+        f"/api/campaigns/{campaign_id}/meta-image",
+        content=image_bytes,
+        headers={"Content-Type": "image/jpeg"},
+    )
+    assert invalid_type.status_code == 422
+
+    uploaded = client.put(
+        f"/api/campaigns/{campaign_id}/meta-image",
+        content=image_bytes,
+        headers={"Content-Type": "image/png"},
+    )
+    assert uploaded.status_code == 200
+    image_url = uploaded.json()["meta_image_url"]
+    assert image_url == (
+        f"https://marketing.example/api/campaigns/{campaign_id}/meta-image"
+    )
+
+    monkeypatch.setenv("APP_AUTH_USERNAME", "operator")
+    monkeypatch.setenv("APP_AUTH_PASSWORD", "test-password")
+    fetched = client.get(urlsplit(image_url).path)
+    assert fetched.status_code == 200
+    assert fetched.content == image_bytes
+    assert fetched.headers["content-type"] == "image/png"
+    assert fetched.headers["x-content-type-options"] == "nosniff"
+
+    authorization = "Basic " + base64.b64encode(
+        b"operator:test-password"
+    ).decode("ascii")
+    detail = client.get(
+        f"/api/campaigns/{campaign_id}",
+        headers={"Authorization": authorization},
+    )
+    assert detail.json()["campaign"]["meta_image_url"] == image_url
+
+
+def test_meta_image_upload_rejects_files_over_the_size_limit(
+    client: TestClient,
+) -> None:
+    created = client.post(
+        "/api/campaigns",
+        json={
+            "name": "Oversized image test",
+            "product_name": "Smart Bottle",
+            "product_description": "Insulated bottle with a temperature display.",
+            "target_audience_size": 1000,
+            "selling_price": 1499,
+            "unit_cost": 550,
+            "marketing_budget": 10000,
+            "goal_target": 0,
+            "channels": ["meta_facebook"],
+        },
+    )
+    campaign_id = created.json()["campaign"]["id"]
+
+    response = client.put(
+        f"/api/campaigns/{campaign_id}/meta-image",
+        content=b"x" * (5 * 1024 * 1024 + 1),
+        headers={"Content-Type": "image/png"},
+    )
+
+    assert response.status_code == 413
 
 
 def test_admin_routes_are_public_when_operator_auth_is_unset(

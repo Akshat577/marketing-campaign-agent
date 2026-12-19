@@ -9,6 +9,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -79,6 +80,19 @@ class CampaignRow(Base):
         cascade="all, delete-orphan",
         uselist=False,
     )
+
+
+class CampaignMetaImageRow(Base):
+    __tablename__ = "campaign_meta_images"
+
+    campaign_id: Mapped[str] = mapped_column(
+        String(40),
+        ForeignKey("campaigns.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    content_type: Mapped[str] = mapped_column(String(24), nullable=False)
+    image_data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now_dt)
 
 
 class CampaignDestinationRow(Base):

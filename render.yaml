@@ -12,6 +12,8 @@ services:
         value: production
       - key: SECRET_ENCRYPTION_KEY
         sync: false
+      - key: PUBLIC_BASE_URL
+        value: https://marketing-campaign-agent-7ult.onrender.com
       - key: DATABASE_URL
         fromDatabase:
           name: marketing-agent-db

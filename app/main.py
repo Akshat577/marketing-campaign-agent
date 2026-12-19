@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from sqlalchemy import func, or_
 from sqlalchemy.exc import IntegrityError
 
+from app.config import get_public_base_url
 from app.agent.analytics import (
     apply_optimization_recommendations,
     compute_campaign_analytics,
@@ -67,6 +68,11 @@ from app.integrations.commerce import (
     resolve_commerce_webhook_secret,
     verify_commerce_webhook_signature,
 )
+from app.images import (
+    MAX_META_IMAGE_BYTES,
+    MAX_STORED_META_IMAGE_BYTES,
+    validate_meta_image,
+)
 from app.models import (
     ALL_CHANNELS,
     CHANNEL_LABELS,
@@ -86,6 +92,7 @@ from app.models import (
 from app.orm_models import (
     AgentLogRow,
     CampaignRow,
+    CampaignMetaImageRow,
     CampaignContactRow,
     CampaignMessageRow,
     ChannelExecutionRow,
@@ -133,18 +140,23 @@ app = FastAPI(
 )
 
 
-def _is_public_route(path: str) -> bool:
+def _is_public_route(method: str, path: str) -> bool:
     return (
         path == "/api/health"
         or path.startswith(("/api/webhooks/", "/unsubscribe/", "/t/", "/l/"))
         or (path.startswith("/api/campaigns/") and path.endswith("/leads"))
+        or (
+            method == "GET"
+            and path.startswith("/api/campaigns/")
+            and path.endswith("/meta-image")
+        )
     )
 
 
 @app.middleware("http")
 async def require_operator_auth(request: Request, call_next: Any) -> Response:
     credentials = operator_credentials()
-    if credentials is None or _is_public_route(request.url.path):
+    if credentials is None or _is_public_route(request.method, request.url.path):
         return await call_next(request)
 
     authorization = request.headers.get("Authorization", "")
@@ -534,6 +546,102 @@ def list_campaigns() -> dict[str, Any]:
 def create_campaign(payload: CampaignCreateRequest, request: Request) -> dict[str, Any]:
     campaign_id = start_campaign_workflow(payload)
     return _serialize_campaign_detail(campaign_id, request)
+
+
+async def _read_meta_image_body(request: Request) -> bytes:
+    content_length = request.headers.get("content-length", "")
+    if content_length:
+        try:
+            if int(content_length) > MAX_META_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Image must be no larger than 5 MB.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid Content-Length header.") from exc
+
+    image_data = bytearray()
+    async for chunk in request.stream():
+        image_data.extend(chunk)
+        if len(image_data) > MAX_META_IMAGE_BYTES:
+            raise HTTPException(status_code=413, detail="Image must be no larger than 5 MB.")
+    return bytes(image_data)
+
+
+@app.put("/api/campaigns/{campaign_id}/meta-image")
+async def upload_campaign_meta_image(campaign_id: str, request: Request) -> dict[str, Any]:
+    with db_session() as session:
+        if not session.get(CampaignRow, campaign_id):
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+
+    image_data = await _read_meta_image_body(request)
+    content_type = request.headers.get("content-type", "")
+    try:
+        validated_content_type = validate_meta_image(content_type, image_data)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    try:
+        public_base_url = get_public_base_url(_base_url(request))
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+    image_url = f"{public_base_url}/api/campaigns/{campaign_id}/meta-image"
+    with db_session() as session:
+        campaign = session.get(CampaignRow, campaign_id)
+        if not campaign:
+            raise HTTPException(status_code=404, detail="Campaign not found.")
+
+        stored_bytes = (
+            session.query(func.coalesce(func.sum(func.length(CampaignMetaImageRow.image_data)), 0))
+            .scalar()
+            or 0
+        )
+        stored_image = session.get(CampaignMetaImageRow, campaign_id)
+        previous_size = len(stored_image.image_data) if stored_image else 0
+        if stored_bytes - previous_size + len(image_data) > MAX_STORED_META_IMAGE_BYTES:
+            raise HTTPException(
+                status_code=507,
+                detail="Stored Meta images reached the 100 MB limit.",
+            )
+
+        if stored_image:
+            stored_image.content_type = validated_content_type
+            stored_image.image_data = image_data
+            stored_image.updated_at = utc_now_dt()
+        else:
+            session.add(
+                CampaignMetaImageRow(
+                    campaign_id=campaign_id,
+                    content_type=validated_content_type,
+                    image_data=image_data,
+                    updated_at=utc_now_dt(),
+                )
+            )
+        campaign.meta_image_url = image_url
+        campaign.updated_at = utc_now_dt()
+
+    return {
+        "campaign_id": campaign_id,
+        "meta_image_url": image_url,
+        "content_type": validated_content_type,
+        "size_bytes": len(image_data),
+    }
+
+
+@app.get("/api/campaigns/{campaign_id}/meta-image", name="get_campaign_meta_image")
+def get_campaign_meta_image(campaign_id: str) -> Response:
+    with db_session() as session:
+        image = session.get(CampaignMetaImageRow, campaign_id)
+        if not image:
+            raise HTTPException(status_code=404, detail="Campaign image not found.")
+        image_data = image.image_data
+        content_type = image.content_type
+
+    return Response(
+        content=image_data,
+        media_type=content_type,
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @app.post("/api/campaigns/from-brief")

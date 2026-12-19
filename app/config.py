@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
+
 from dotenv import load_dotenv
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -30,6 +32,25 @@ def get_gemini_api_key() -> str:
 
 def get_commerce_webhook_secret() -> str:
     return os.getenv("COMMERCE_WEBHOOK_SECRET", "").strip()
+
+
+def get_public_base_url(request_base_url: str) -> str:
+    base_url = os.getenv("PUBLIC_BASE_URL", "").strip() or request_base_url.strip()
+    try:
+        parsed = urlsplit(base_url)
+    except ValueError as exc:
+        raise ValueError("PUBLIC_BASE_URL must be a public HTTPS origin.") from exc
+    if (
+        parsed.scheme.lower() != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("PUBLIC_BASE_URL must be a public HTTPS origin.")
+    return base_url.rstrip("/")
 
 
 def get_provider_env_config() -> dict[str, str]:

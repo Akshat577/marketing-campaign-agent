@@ -77,9 +77,12 @@
             <div class="muted">Tracking links forward shoppers here with the campaign and creative UTM parameters.</div>
           </div>
           <div class="form-group span-2">
-            <label for="metaImageUrl">Public HTTPS Image URL (required for Meta ad drafts)</label>
+            <label for="metaImageUrl">Public HTTPS Image URL (alternative to upload)</label>
             <input id="metaImageUrl" type="url" placeholder="https://yourstore.com/images/product.jpg" />
-            <div class="muted">Meta needs a publicly reachable JPG/PNG image. No image is uploaded by this app.</div>
+            <div class="muted">Meta requires a publicly reachable JPG/PNG image. Enter a public URL or upload an image below.</div>
+            <label for="metaImageFile">Upload Meta image (JPG/PNG, up to 5 MB)</label>
+            <input id="metaImageFile" type="file" accept="image/jpeg,image/png" />
+            <div class="muted">Uploaded images are stored with the campaign and served from its public HTTPS image URL.</div>
           </div>
 
           <div class="form-group">
@@ -328,6 +331,17 @@
             </div>
             <div id="campaignAudienceStatus" class="muted" aria-live="polite"></div>
           </div>
+            <div id="campaignMetaImageCard" class="approval-banner hidden">
+              <div>
+                <strong>Meta ad image</strong>
+                <div id="campaignMetaImageStatus" class="muted" aria-live="polite"></div>
+                <img id="campaignMetaImagePreview" class="meta-image-preview hidden" alt="Campaign Meta ad image preview" />
+              </div>
+              <div class="header-actions">
+                <input id="campaignMetaImageFile" type="file" accept="image/jpeg,image/png" aria-label="Upload campaign Meta image" />
+                <button id="uploadCampaignMetaImageBtn" class="btn btn-secondary">Upload JPG/PNG</button>
+              </div>
+            </div>
           <div class="filter-bar" id="creativeFilters"></div>
           <div id="creativesGrid" class="creatives-grid"></div>
         </div>

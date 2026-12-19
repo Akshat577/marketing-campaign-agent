@@ -63,6 +63,24 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function validateMetaImageFile(file) {
+  if (!["image/jpeg", "image/png"].includes(file.type)) {
+    throw new Error("Choose a JPG or PNG image.");
+  }
+  if (file.size === 0 || file.size > 5 * 1024 * 1024) {
+    throw new Error("Image must be non-empty and no larger than 5 MB.");
+  }
+}
+
+async function uploadCampaignMetaImage(campaignId, file) {
+  validateMetaImageFile(file);
+  return api(`/api/campaigns/${campaignId}/meta-image`, {
+    method: "PUT",
+    headers: { "Content-Type": file.type },
+    body: file,
+  });
+}
+
 async function loadHealthAndList() {
   const [health, listRes] = await Promise.all([
     api("/api/health"),
@@ -214,6 +232,18 @@ function renderCampaignDetail() {
   $("campSourceBadge").textContent = `LangGraph • ${s.planner_source || "built-in"}`;
   $("campCycleBadge").textContent = `Opt Cycle #${c.optimization_cycle || 0}`;
   $("openLandingLink").href = c.landing_url;
+
+  const usesMeta = (c.channels || []).some((channel) =>
+    ["meta_facebook", "meta_instagram"].includes(channel)
+  );
+  const hasMetaImage = Boolean(c.meta_image_url);
+  $("campaignMetaImageCard").classList.toggle("hidden", !usesMeta);
+  $("campaignMetaImageStatus").textContent = hasMetaImage
+    ? `Image URL ready for Meta: ${c.meta_image_url}`
+    : "Upload a JPG/PNG or add a public HTTPS image URL before approving Meta drafts.";
+  $("campaignMetaImagePreview").classList.toggle("hidden", !hasMetaImage);
+  $("campaignMetaImagePreview").src = c.meta_image_url || "";
+  $("approveLaunchBtn").disabled = !awaiting || (usesMeta && !hasMetaImage);
 
   $("approvalBanner").classList.toggle("hidden", !awaiting);
   $("executionStatusBanner").classList.toggle("hidden", !executionStatuses.includes(c.status));
@@ -945,6 +975,8 @@ $("fillSampleBtn").addEventListener("click", () => {
   $("campaignDurationDays").value = "30";
   $("campaignStartDate").value = localDateInputValue();
   $("campaignTimezone").value = "Asia/Kolkata";
+  $("metaImageUrl").value = "";
+  $("metaImageFile").value = "";
   $("audienceSize").value = "500000";
   $("audienceDesc").value = "Urban fitness enthusiasts, office professionals & college students aged 21-38";
   $("marketingNotes").value =
@@ -960,6 +992,20 @@ $("createCampaignForm").addEventListener("submit", async (e) => {
   if (!channels.length) {
     showToast("Select at least one marketing channel.");
     return;
+  }
+  const metaImageFile = $("metaImageFile").files[0] || null;
+  const metaImageUrl = $("metaImageUrl").value.trim();
+  if (metaImageFile && metaImageUrl) {
+    showToast("Choose either an image URL or an upload, not both.");
+    return;
+  }
+  if (metaImageFile) {
+    try {
+      validateMetaImageFile(metaImageFile);
+    } catch (err) {
+      showToast(err.message);
+      return;
+    }
   }
   const btn = $("createSubmitBtn");
   btn.disabled = true;
@@ -977,7 +1023,7 @@ $("createCampaignForm").addEventListener("submit", async (e) => {
         target_country_code: $("targetCountryCode").value,
         target_audience_size: Number($("audienceSize").value),
         currency: $("currency").value,
-        meta_image_url: $("metaImageUrl").value.trim() || null,
+        meta_image_url: metaImageUrl || null,
         selling_price: Number($("sellingPrice").value),
         unit_cost: Number($("unitCost").value),
         shipping_cost_per_unit: Number($("shippingCostPerUnit").value || 0),
@@ -999,6 +1045,18 @@ $("createCampaignForm").addEventListener("submit", async (e) => {
       }),
     });
     state.activeId = detail.campaign.id;
+    let imageUploadError = "";
+    if (metaImageFile) {
+      try {
+        const uploaded = await uploadCampaignMetaImage(
+          detail.campaign.id,
+          metaImageFile
+        );
+        detail.campaign.meta_image_url = uploaded.meta_image_url;
+      } catch (err) {
+        imageUploadError = err.message;
+      }
+    }
     state.activeDetail = detail;
     const listRes = await api("/api/campaigns");
     state.campaigns = listRes.campaigns || [];
@@ -1007,12 +1065,38 @@ $("createCampaignForm").addEventListener("submit", async (e) => {
     $("campaignView").classList.remove("hidden");
     renderCampaignDetail();
     switchTab("creatives");
-    showToast("Plan & creatives ready! Review and approve to launch.");
+    showToast(
+      imageUploadError
+        ? `Campaign ready, but image upload failed: ${imageUploadError}. Retry in the Creatives tab.`
+        : "Plan & creatives ready! Review and approve to launch."
+    );
   } catch (err) {
     showToast(err.message);
   } finally {
     btn.disabled = false;
     btn.textContent = "Run Planning & Creative Agents";
+  }
+});
+
+$("uploadCampaignMetaImageBtn").addEventListener("click", async () => {
+  if (!state.activeId || !state.activeDetail) return;
+  const file = $("campaignMetaImageFile").files[0];
+  if (!file) {
+    showToast("Choose a JPG or PNG image first.");
+    return;
+  }
+  const button = $("uploadCampaignMetaImageBtn");
+  button.disabled = true;
+  try {
+    const uploaded = await uploadCampaignMetaImage(state.activeId, file);
+    state.activeDetail.campaign.meta_image_url = uploaded.meta_image_url;
+    $("campaignMetaImageFile").value = "";
+    renderCampaignDetail();
+    showToast("Meta image uploaded and available at its public HTTPS URL.");
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    button.disabled = false;
   }
 });
 

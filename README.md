@@ -32,6 +32,12 @@ planner creates dated phases spanning the full duration and assigns each phase
 a share of the campaign budget. Costs not supplied in chat use zero-valued
 defaults; review the cost assumptions before approval.
 
+For Meta campaigns, enter a public HTTPS JPG/PNG URL or upload a JPG/PNG from
+the campaign form or **Creatives** tab. Uploads are validated, limited to 5 MB
+each, stored in the campaign database, and served from a public HTTPS URL.
+`PUBLIC_BASE_URL` should be set to the app's public HTTPS origin when running
+behind a reverse proxy.
+
 ## Metrics and Reporting
 
 Unit economics, projections, attribution ratios, and optimization budgets are
@@ -153,9 +159,10 @@ charges. Email and SMS remain separate, consent-gated sends.
 
 Meta drafts require a Facebook Page ID, an Instagram professional account ID
 for Instagram placements, a public HTTPS destination URL, and a public HTTPS
-image URL supplied with the campaign. Google Search drafts require a supported
-country target, a destination URL, generated keyword/ad copy, and Google Ads
-API access. Configure `META_PAGE_ID`, `META_INSTAGRAM_ACTOR_ID`, and
+image URL supplied with or uploaded to the campaign. Google Search drafts
+require a supported country target, a destination URL, generated keyword/ad
+copy, and Google Ads API access. Configure `META_PAGE_ID`,
+`META_INSTAGRAM_ACTOR_ID`, and
 `GOOGLE_ADS_LOGIN_CUSTOMER_ID` in `.env` as needed, or use **Platform & API
 Settings**. Platform authorization, account eligibility, billing, and policy
 approval are controlled by Meta/Google; validate drafts in those accounts

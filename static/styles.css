@@ -281,3 +281,11 @@ th { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spa
   .brief-chat-input { align-items: stretch; flex-direction: column; }
   .brief-chat-input .btn { align-self: flex-end; }
 }
+.meta-image-preview {
+  display: block;
+  max-width: 240px;
+  max-height: 180px;
+  margin-top: 10px;
+  border-radius: 8px;
+  object-fit: contain;
+}
