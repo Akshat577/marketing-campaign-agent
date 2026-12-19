@@ -10,10 +10,6 @@ services:
     envVars:
       - key: APP_ENV
         value: production
-      - key: APP_AUTH_USERNAME
-        sync: false
-      - key: APP_AUTH_PASSWORD
-        sync: false
       - key: SECRET_ENCRYPTION_KEY
         sync: false
       - key: DATABASE_URL

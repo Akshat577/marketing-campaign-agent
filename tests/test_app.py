@@ -491,6 +491,16 @@ def test_operator_auth_protects_admin_routes_but_not_health(
     assert authorized.status_code == 200
 
 
+def test_admin_routes_are_public_when_operator_auth_is_unset(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("APP_AUTH_USERNAME", raising=False)
+    monkeypatch.delenv("APP_AUTH_PASSWORD", raising=False)
+
+    assert client.get("/api/settings").status_code == 200
+
+
 def test_provider_settings_are_encrypted_and_legacy_secrets_migrate(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,
@@ -526,7 +536,7 @@ def test_provider_settings_are_encrypted_and_legacy_secrets_migrate(
     )
 
 
-def test_production_requires_operator_auth_and_encryption_key(
+def test_production_requires_encryption_key_but_not_operator_auth(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("APP_ENV", "production")
@@ -534,11 +544,6 @@ def test_production_requires_operator_auth_and_encryption_key(
     monkeypatch.delenv("APP_AUTH_PASSWORD", raising=False)
     monkeypatch.delenv("SECRET_ENCRYPTION_KEY", raising=False)
 
-    with pytest.raises(RuntimeError, match="APP_AUTH_USERNAME"):
-        validate_security_configuration()
-
-    monkeypatch.setenv("APP_AUTH_USERNAME", "operator")
-    monkeypatch.setenv("APP_AUTH_PASSWORD", "password")
     with pytest.raises(RuntimeError, match="SECRET_ENCRYPTION_KEY"):
         validate_security_configuration()
 

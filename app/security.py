@@ -68,8 +68,6 @@ def validate_security_configuration() -> None:
 
     if bool(username) != bool(password):
         raise RuntimeError("Set both APP_AUTH_USERNAME and APP_AUTH_PASSWORD.")
-    if production and not username:
-        raise RuntimeError("APP_AUTH_USERNAME and APP_AUTH_PASSWORD are required in production.")
     if production and not os.getenv("SECRET_ENCRYPTION_KEY", "").strip():
         raise RuntimeError("SECRET_ENCRYPTION_KEY is required in production.")
     _fernet()

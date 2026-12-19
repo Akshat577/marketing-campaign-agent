@@ -52,11 +52,12 @@ ad or messaging providers, and simulated metrics do not replace provider
 readiness states.
 
 Administrative routes, including campaign, settings, and publishing operations,
-use HTTP Basic operator authentication when `APP_AUTH_USERNAME` and
+use HTTP Basic operator authentication when both `APP_AUTH_USERNAME` and
 `APP_AUTH_PASSWORD` are set. In production (`APP_ENV=production`), startup
-fails unless both are configured along with `SECRET_ENCRYPTION_KEY`. The health
-check, signed provider webhooks, tracking/unsubscribe links, landing pages, and
-lead submission endpoint remain public for their intended integrations.
+requires `SECRET_ENCRYPTION_KEY`; operator authentication is optional. If those
+credentials are unset, all administrative routes are public. The health check,
+signed provider webhooks, tracking/unsubscribe links, landing pages, and lead
+submission endpoint remain public for their intended integrations.
 
 ### Temporary Render test deployment
 
@@ -66,11 +67,13 @@ PostgreSQL database for testing. Render's free PostgreSQL database expires
 data. The free web service can also sleep while idle. Choose a persistent
 database plan before using the app for ongoing operations.
 
-In Render, create a Blueprint from this GitHub repository and enter the
-requested operator username, password, and Fernet encryption key in the
-browser prompt. Keep those values private. Provider credentials such as Gemini,
-Twilio, and email can be entered later in **Platform & API Settings**. The app
-does not launch ads or send messages without their separate confirmation flows.
+This Render test deployment intentionally leaves operator authentication
+disabled. Anyone who can reach the public URL can access campaign, settings,
+and publishing routes, so do not configure real provider credentials or
+recipient data on this deployment. The Fernet encryption key remains required
+and must be kept private. Provider credentials can be entered later in
+**Platform & API Settings**; ad publishing and message sends still require
+their separate confirmation flows.
 
 ### Actual ad metrics and message delivery status
 
